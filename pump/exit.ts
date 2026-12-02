@@ -56,12 +56,12 @@ export function evaluateExit(state: ExitState): ExitResult {
   const age = state.nowMs - state.openedAtMs;
   const activate = state.trailingActivatePct ?? 0;
   const trailGap = state.trailingStopPct ?? 0;
-  let peak = state.peakQuoteSol ?? 0n;
-  const armed = activate > 0 && (peak > 0n || pnlPoints(pnl) >= activate);
-  if (armed && state.quoteSol > peak) {
+  let peak = state.peakQuoteSol && state.peakQuoteSol > 0n ? state.peakQuoteSol : state.solIn;
+  if (state.quoteSol > peak) {
     peak = state.quoteSol;
   }
-  const peakBps = peak > 0n ? pnlBps(state.solIn, peak) : pnl;
+  const peakBps = pnlBps(state.solIn, peak);
+  const armed = activate > 0 && pnlPoints(peakBps) >= activate;
 
   const loss = (state.solIn * BigInt(Math.max(0, Math.floor(state.stopLossPercent)))) / 100n;
   const stop = state.solIn - loss;

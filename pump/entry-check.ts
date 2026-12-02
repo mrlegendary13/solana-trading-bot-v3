@@ -1,19 +1,31 @@
-/** Spot price in lamports per 1e6 raw tokens. A lower number is a cheaper coin. */
-export function spotPrice(quoteReserve: bigint, tokenReserve: bigint): bigint {
-  if (quoteReserve <= 0n || tokenReserve <= 0n) {
-    return 0n;
+/** Lamports of quote per raw token, with 12 decimal places. */
+export function formatTokenPrice(quoteLamports: bigint, tokenAmount: bigint): string {
+  if (quoteLamports <= 0n || tokenAmount <= 0n) {
+    return '0';
   }
-  return (quoteReserve * 1_000_000n) / tokenReserve;
+  const scale = 1_000_000_000_000n;
+  const scaled = (quoteLamports * scale) / tokenAmount;
+  const whole = scaled / scale;
+  const frac = (scaled % scale).toString().padStart(12, '0').replace(/0+$/, '') || '0';
+  return `${whole}.${frac}`;
+}
+
+/** How far `after` fell from `before`, in percent. Zero when it did not fall. */
+export function relativeDropPct(before: bigint, after: bigint): number {
+  if (before <= 0n || after >= before) {
+    return 0;
+  }
+  return Number(((before - after) * 10_000n) / before) / 100;
 }
 
 /**
- * Skip when the decision price is more than maxDropPct below the first price,
- * or when real SOL in the curve or pool fell. A delay of 0 disables the check.
+ * Skip only when the executable sell value, or the curve's real SOL, is down by
+ * more than maxDropPct percent. A disabled check (delay 0) never skips.
  */
 export function entryMomentumReason(input: {
   enabled: boolean;
-  firstPrice: bigint;
-  decisionPrice: bigint;
+  firstValue: bigint;
+  decisionValue: bigint;
   firstReal: bigint;
   decisionReal: bigint;
   maxDropPct: number;
@@ -21,15 +33,14 @@ export function entryMomentumReason(input: {
   if (!input.enabled) {
     return null;
   }
-  if (input.decisionReal < input.firstReal) {
-    return `real SOL fell from ${input.firstReal.toString()} to ${input.decisionReal.toString()} lamports`;
+  const limit = Math.max(0, input.maxDropPct);
+  const valueDrop = relativeDropPct(input.firstValue, input.decisionValue);
+  if (limit > 0 && valueDrop > limit) {
+    return `executable sell value dropped ${valueDrop.toFixed(2)}%`;
   }
-  const drop = Math.max(0, Math.min(100, Math.floor(input.maxDropPct)));
-  if (drop > 0 && input.firstPrice > 0n) {
-    const floor = (input.firstPrice * BigInt(100 - drop)) / 100n;
-    if (input.decisionPrice < floor) {
-      return `price dropped more than ${drop}% since the coin was first seen`;
-    }
+  const realDrop = relativeDropPct(input.firstReal, input.decisionReal);
+  if (limit > 0 && realDrop > limit) {
+    return `real SOL dropped ${realDrop.toFixed(2)}%`;
   }
   return null;
 }

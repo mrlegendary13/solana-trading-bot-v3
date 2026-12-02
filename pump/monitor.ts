@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { logger, serializeLogError } from '../helpers/logger';
 import { isTransientRpcError } from '../helpers/rpc-error';
+import { withRpcPriority } from '../helpers/rpc-limit';
 import { evaluateExit, exitShouldSend, ExitDecision } from './exit';
 import { PumpTrader } from './trader';
 import { decodeBondingCurve, decodePumpSwapPool } from './layout';
@@ -56,6 +57,9 @@ interface Watched {
   stuckReal: bigint;
   id: string;
   peakQuote: bigint;
+  peakPnlBps: number;
+  lastQuoteAtMs: number;
+  quoting: boolean;
   lastQuote: bigint;
   extended: boolean;
   exitAttempted: boolean;
@@ -130,7 +134,10 @@ export class PositionMonitor {
       stuck: false,
       stuckReal: 0n,
       id: positionId(input.mint.toBase58(), venue, openedAtMs),
-      peakQuote: 0n,
+      peakQuote: input.solIn > 0n ? input.solIn : 1n,
+      peakPnlBps: 0,
+      lastQuoteAtMs: 0,
+      quoting: false,
       lastQuote: input.solIn > 0n ? input.solIn : 1n,
       extended: false,
       exitAttempted: false,
@@ -200,7 +207,10 @@ export class PositionMonitor {
       stuck: false,
       stuckReal: 0n,
       id: positionId(key, venue, openedAtMs),
-      peakQuote: 0n,
+      peakQuote: solIn,
+      peakPnlBps: 0,
+      lastQuoteAtMs: 0,
+      quoting: false,
       lastQuote: solIn,
       extended: false,
       exitAttempted: false,
@@ -256,14 +266,33 @@ export class PositionMonitor {
 
   private async tick(mint: string) {
     const row = this.watched.get(mint);
-    if (!row || row.selling) {
+    if (!row) {
       return;
     }
     try {
-      const quote = await this.quote(row);
-      if (!quote) {
+      if (row.quoting) {
+        this.warnQuoteGap(row, Date.now());
         return;
       }
+      row.quoting = true;
+      let quote: { sol: bigint; real: bigint } | null;
+      try {
+        quote = await withRpcPriority(() => this.quote(row));
+      } finally {
+        row.quoting = false;
+      }
+      const now = Date.now();
+      if (!quote) {
+        this.warnQuoteGap(row, now);
+        return;
+      }
+      if (row.lastQuoteAtMs > 0 && now - row.lastQuoteAtMs > 3_000) {
+        logger.warn(
+          { mint, gapMs: now - row.lastQuoteAtMs },
+          'No fresh price quote for more than 3s',
+        );
+      }
+      row.lastQuoteAtMs = now;
       const decision = evaluateExit({
         solIn: row.solIn,
         quoteSol: quote.sol,
@@ -283,11 +312,14 @@ export class PositionMonitor {
       });
       row.streak = decision.streak;
       row.peakQuote = decision.peakQuoteSol;
+      row.peakPnlBps = Math.max(row.peakPnlBps, decision.pnlBps);
       row.lastQuote = quote.sol;
+      if (row.selling) {
+        return;
+      }
       if (decision.extended) {
         row.extended = true;
       }
-      const now = Date.now();
       const deadline = row.extended ? this.config.maxHoldMs : this.config.priceCheckDurationMs;
       let exitDecision = decision.decision;
       if (!row.exitAttempted && deadline > 0 && now - row.openedAtMs > deadline + 30_000) {
@@ -382,6 +414,7 @@ export class PositionMonitor {
         this.exitLock.finish(row.id, closed);
       }
     } catch (error) {
+      this.warnQuoteGap(row, Date.now());
       if (isTransientRpcError(error)) {
         return;
       }
@@ -394,21 +427,31 @@ export class PositionMonitor {
     }
   }
 
+  private warnQuoteGap(row: Watched, now: number) {
+    if (row.lastQuoteAtMs <= 0 || now - row.lastQuoteAtMs <= 3_000) {
+      return;
+    }
+    this.repeat(row, 'No fresh price quote for more than 3s', { gapMs: now - row.lastQuoteAtMs }, 'error');
+  }
+
   private async quote(row: Watched): Promise<{ sol: bigint; real: bigint } | null> {
     const curvePk = bondingCurvePda(row.mint);
     const curveInfo = await this.connection.getAccountInfo(curvePk);
     const curve = curveInfo ? decodeBondingCurve(curveInfo.data as Buffer) : null;
     if (curve && !curve.complete) {
       const protocol = curveFee(curve.creatorFeeBps);
-      const virtual = quoteBondingCurveSell(
-        row.tokens,
-        curve.virtualTokenReserves,
-        curve.virtualQuoteReserves,
-        BONDING_CURVE_PROTOCOL_FEE_BPS,
-        protocol,
-      );
-      const sol = cappedSellQuote(virtual, curve.realQuoteReserves);
-      return { sol, real: curve.realQuoteReserves };
+      const adjust = this.config.dryRun ? this.trader.dryRunCurveAdjust(row.mint.toBase58()) : undefined;
+      let virtualToken = curve.virtualTokenReserves;
+      let virtualQuote = curve.virtualQuoteReserves;
+      let realQuote = curve.realQuoteReserves;
+      if (adjust && virtualToken > adjust.tokensRemoved) {
+        virtualToken -= adjust.tokensRemoved;
+        virtualQuote += adjust.quoteAdded;
+        realQuote += adjust.quoteAdded;
+      }
+      const virtual = quoteBondingCurveSell(row.tokens, virtualToken, virtualQuote, BONDING_CURVE_PROTOCOL_FEE_BPS, protocol);
+      const sol = cappedSellQuote(virtual, realQuote);
+      return { sol, real: realQuote };
     }
     const poolPk = row.swap?.pool ?? canonicalPumpPoolPda(row.mint);
     const poolInfo = await this.connection.getAccountInfo(poolPk);
@@ -431,13 +474,26 @@ export class PositionMonitor {
     ]);
     const realBase = BigInt(base.value.amount);
     const realQuote = BigInt(quote.value.amount);
-    const quoteReserve = realQuote + (pool.virtualQuoteReserves > 0n ? pool.virtualQuoteReserves : 0n);
+    const adjust = this.config.dryRun ? this.trader.dryRunCurveAdjust(row.mint.toBase58()) : undefined;
+    let baseReserve = realBase;
+    let quoteReserve = realQuote + (pool.virtualQuoteReserves > 0n ? pool.virtualQuoteReserves : 0n);
+    let real = !isSolQuoteMint(pool.baseMint) ? realQuote : realBase;
+    if (adjust) {
+      if (!isSolQuoteMint(pool.baseMint)) {
+        if (baseReserve > adjust.tokensRemoved) baseReserve -= adjust.tokensRemoved;
+        quoteReserve += adjust.quoteAdded;
+        real += adjust.quoteAdded;
+      } else {
+        if (quoteReserve > adjust.tokensRemoved) quoteReserve -= adjust.tokensRemoved;
+        baseReserve += adjust.quoteAdded;
+        real += adjust.quoteAdded;
+      }
+    }
     const fee = PUMPSWAP_LP_FEE_BPS + PUMPSWAP_PROTOCOL_FEE_BPS + (pool.creatorFeeBps > 0n ? pool.creatorFeeBps : PUMPSWAP_CREATOR_FEE_BPS);
     const tokenIsBase = !isSolQuoteMint(pool.baseMint);
     const virtual = tokenIsBase
-      ? quotePumpSwapSell(row.tokens, realBase, quoteReserve, fee)
-      : quotePumpSwapBuy(row.tokens, realBase, quoteReserve, fee);
-    const real = tokenIsBase ? realQuote : realBase;
+      ? quotePumpSwapSell(row.tokens, baseReserve, quoteReserve, fee)
+      : quotePumpSwapBuy(row.tokens, baseReserve, quoteReserve, fee);
     return { sol: cappedSellQuote(virtual, real), real };
   }
 
@@ -545,7 +601,7 @@ export class PositionMonitor {
     const solOut = row.lastQuote;
     const pnlLamports = solOut - row.solIn;
     const pnlPct = row.solIn > 0n ? (Number(pnlLamports) * 100) / Number(row.solIn) : 0;
-    const peakPct = row.solIn > 0n ? (Number(row.peakQuote - row.solIn) * 100) / Number(row.solIn) : 0;
+    const peakPct = (row.peakPnlBps / 100).toFixed(2);
     logger.info(
       {
         mint,
@@ -554,7 +610,7 @@ export class PositionMonitor {
         solIn: solToString(row.solIn),
         solOut: solToString(solOut),
         pnlPct: pnlPct.toFixed(2),
-        peakPnlPct: peakPct.toFixed(2),
+        peakPnlPct: peakPct,
         holdMs: Date.now() - row.openedAtMs,
       },
       'Position closed',

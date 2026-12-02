@@ -50,6 +50,14 @@ export function isSolQuoteMint(mint: PublicKey): boolean {
   return mint.equals(PublicKey.default) || mint.equals(NATIVE_MINT);
 }
 
+const USDC_MINT = new PublicKey('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v');
+
+/** WSOL and USDC are quote assets, not tokens the bot should buy. */
+export function isQuoteAssetMint(mint: PublicKey | string): boolean {
+  const key = typeof mint === 'string' ? mint : mint.toBase58();
+  return key === NATIVE_MINT.toBase58() || key === USDC_MINT.toBase58() || key === PublicKey.default.toBase58();
+}
+
 /**
  * SOL pairs are not always token-base / SOL-quote. Canonical graduations are.
  * Other pools put WSOL on the base side. Return the non-SOL mint either way.

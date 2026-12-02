@@ -42,7 +42,10 @@ import { bondingCurvePda, canonicalPumpPoolPda, pumpAmmGlobalConfigPda, pumpGlob
 import { PositionBook, PumpPosition, PumpSwapPosition } from './positions';
 import {
   applySlippage,
+  bondingCurveQuoteAdded,
   curveProgressPercent,
+  executablePumpBuyValue,
+  executablePumpSwapBuyValue,
   higherFee,
   lamportsToSol,
   marketCapLamports,
@@ -51,11 +54,12 @@ import {
   quoteBondingCurveSell,
   quotePumpSwapBuy,
   quotePumpSwapSell,
+  pumpSwapQuoteAdded,
   sellSlippageForAttempt,
 } from './quotes';
 import { QualityConfig, checkTokenQuality } from './quality';
 import { DryRunBalances } from './dry-run-balance';
-import { spotPrice, entryMomentumReason } from './entry-check';
+import { formatTokenPrice, entryMomentumReason } from './entry-check';
 import { ReentryBook } from './reentry';
 import { SellAccountCache } from './sell-accounts';
 import { SessionStats } from './session-stats';
@@ -123,7 +127,7 @@ export class PumpTrader {
   private readonly reentry = new ReentryBook();
   private readonly sellAccounts = new SellAccountCache();
   private readonly firstSeen = new Map<string, number>();
-  private readonly entrySnap = new Map<string, { seenAt: number; firstPrice: bigint; decisionPrice: bigint }>();
+  private readonly entrySnap = new Map<string, { seenAt: number; firstPrice: string; decisionPrice: string }>();
   private blockhashes?: BlockhashCache;
   readonly stats = new SessionStats();
 
@@ -344,7 +348,7 @@ export class PumpTrader {
     const quoted = filled?.tokens ?? expected;
     const tokensOut = this.config.dryRun ? dryRunSellableTokens(quoted) : quoted;
     if (this.config.dryRun) {
-      this.rememberPumpFunding(mint, event.mint, tokenProgram, recipient, tokensOut);
+      this.rememberPumpFunding(mint, event.mint, tokenProgram, recipient, tokensOut, quoted, protocolFeeBps, creatorFeeBps);
     }
     logger.info(
       {
@@ -592,7 +596,7 @@ export class PumpTrader {
     const quoted = filled?.tokens ?? expected;
     const tokensOut = this.config.dryRun ? dryRunSellableTokens(quoted) : quoted;
     if (this.config.dryRun) {
-      this.rememberPumpSwapFunding(mint, position, buybackAta, tokensOut);
+      this.rememberPumpSwapFunding(mint, position, buybackAta, tokensOut, quoted);
     }
     logger.info({ mint, tokensOut: tokensOut.toString(), ...this.entryFields(mint) }, 'PumpSwap buy transaction confirmed');
     const tokenIsBase = position.tokenIsBase;
@@ -1261,13 +1265,25 @@ export class PumpTrader {
 
   private async confirmPumpEntry(mint: PublicKey): Promise<boolean> {
     const seenAt = this.firstSeen.get(mint.toBase58()) ?? Date.now();
+    const spend = this.config.quoteLamports;
     return this.confirmEntry(mint.toBase58(), seenAt, async () => {
       const live = await this.readCurve(mint);
       if (!live) {
         return null;
       }
+      const protocol = this.saneBps((await this.loadPumpGlobal())?.feeBasisPoints ?? 0n, BONDING_CURVE_PROTOCOL_FEE_BPS);
+      const creator = this.saneBps(live.creatorFeeBps, BONDING_CURVE_CREATOR_FEE_BPS);
+      const valued = executablePumpBuyValue(
+        spend,
+        live.virtualTokenReserves,
+        live.virtualQuoteReserves,
+        live.realQuoteReserves,
+        protocol,
+        creator,
+      );
       return {
-        price: spotPrice(live.virtualQuoteReserves, live.virtualTokenReserves),
+        value: valued.sellLamports,
+        price: formatTokenPrice(live.virtualQuoteReserves, live.virtualTokenReserves),
         real: live.realQuoteReserves,
       };
     });
@@ -1276,6 +1292,9 @@ export class PumpTrader {
   private async confirmPoolEntry(position: PumpSwapPosition): Promise<boolean> {
     const mint = position.mint.toBase58();
     const seenAt = this.firstSeen.get(mint) ?? Date.now();
+    const spend = this.config.quoteLamports;
+    const feeBps =
+      PUMPSWAP_LP_FEE_BPS + PUMPSWAP_PROTOCOL_FEE_BPS + higherFee(position.creatorFeeBps, PUMPSWAP_CREATOR_FEE_BPS);
     return this.confirmEntry(mint, seenAt, async () => {
       const reserves = await this.poolReserves(
         position.poolBaseTokenAccount,
@@ -1285,19 +1304,26 @@ export class PumpTrader {
       if (!reserves) {
         return null;
       }
-      return {
-        price: position.tokenIsBase
-          ? spotPrice(reserves.quote, reserves.base)
-          : spotPrice(reserves.base, reserves.quote),
-        real: position.tokenIsBase ? reserves.realQuote : reserves.realBase,
-      };
+      const real = position.tokenIsBase ? reserves.realQuote : reserves.realBase;
+      const valued = executablePumpSwapBuyValue(
+        spend,
+        reserves.base,
+        reserves.quote,
+        real,
+        feeBps,
+        position.tokenIsBase,
+      );
+      const price = position.tokenIsBase
+        ? formatTokenPrice(reserves.quote, reserves.base)
+        : formatTokenPrice(reserves.base, reserves.quote);
+      return { value: valued.sellLamports, price, real };
     });
   }
 
   private async confirmEntry(
     mint: string,
     seenAt: number,
-    read: () => Promise<{ price: bigint; real: bigint } | null>,
+    read: () => Promise<{ value: bigint; price: string; real: bigint } | null>,
   ): Promise<boolean> {
     const first = await read();
     if (!first) {
@@ -1317,23 +1343,29 @@ export class PumpTrader {
     }
     const reason = entryMomentumReason({
       enabled: delay > 0,
-      firstPrice: first.price,
-      decisionPrice: decision.price,
+      firstValue: first.value,
+      decisionValue: decision.value,
       firstReal: first.real,
       decisionReal: decision.real,
       maxDropPct: this.config.entryMaxDropPct,
     });
+    const valueDrop = first.value > 0n ? (Number(decision.value - first.value) * 100) / Number(first.value) : 0;
+    const realDrop = first.real > 0n ? (Number(decision.real - first.real) * 100) / Number(first.real) : 0;
     this.entrySnap.set(mint, { seenAt, firstPrice: first.price, decisionPrice: decision.price });
+    logger.info(
+      {
+        mint,
+        firstSeenPrice: first.price,
+        decisionPrice: decision.price,
+        firstValueLamports: first.value.toString(),
+        decisionValueLamports: decision.value.toString(),
+        valueChangePct: valueDrop.toFixed(4),
+        realSolChangePct: realDrop.toFixed(4),
+        msFromFirstSeen: Date.now() - seenAt,
+      },
+      reason ? `Skipping ${mint}: ${reason}` : 'Entry quote confirmed',
+    );
     if (reason) {
-      logger.info(
-        {
-          mint,
-          firstSeenPrice: first.price.toString(),
-          decisionPrice: decision.price.toString(),
-          msFromFirstSeen: Date.now() - seenAt,
-        },
-        `Skipping ${mint}: ${reason}`,
-      );
       this.stats.skip(reason);
       return false;
     }
@@ -1370,6 +1402,12 @@ export class PumpTrader {
     return this.rejects.reason(mint);
   }
 
+  private readonly dryRunCurve = new Map<string, { tokensRemoved: bigint; quoteAdded: bigint }>();
+
+  dryRunCurveAdjust(mint: string): { tokensRemoved: bigint; quoteAdded: bigint } | undefined {
+    return this.dryRunCurve.get(mint);
+  }
+
   trackedDryRunTokens(mint: string): bigint | undefined {
     const amount = this.dryRunBalances.balance(mint);
     return amount !== undefined && amount > 0n ? amount : undefined;
@@ -1381,8 +1419,15 @@ export class PumpTrader {
     tokenProgram: PublicKey,
     recipient: PublicKey,
     tokensOut: bigint,
+    tokensRemoved: bigint,
+    protocolFeeBps: bigint,
+    creatorFeeBps: bigint,
   ) {
     this.dryRunBalances.credit(mint, tokensOut);
+    this.dryRunCurve.set(mint, {
+      tokensRemoved,
+      quoteAdded: bondingCurveQuoteAdded(this.config.quoteLamports, protocolFeeBps, creatorFeeBps),
+    });
     this.dryRunFunding.set(mint, (tokens) =>
       pumpFundingInstructions({
         user: this.config.wallet.publicKey,
@@ -1395,8 +1440,17 @@ export class PumpTrader {
     );
   }
 
-  private rememberPumpSwapFunding(mint: string, position: PumpSwapPosition, buybackAta: PublicKey, tokensOut: bigint) {
+  private rememberPumpSwapFunding(
+    mint: string,
+    position: PumpSwapPosition,
+    buybackAta: PublicKey,
+    tokensOut: bigint,
+    tokensRemoved: bigint,
+  ) {
+    const feeBps =
+      PUMPSWAP_LP_FEE_BPS + PUMPSWAP_PROTOCOL_FEE_BPS + higherFee(position.creatorFeeBps, PUMPSWAP_CREATOR_FEE_BPS);
     this.dryRunBalances.credit(mint, tokensOut);
+    this.dryRunCurve.set(mint, { tokensRemoved, quoteAdded: pumpSwapQuoteAdded(this.config.quoteLamports, feeBps) });
     this.dryRunFunding.set(mint, (tokens) =>
       pumpSwapFundingInstructions({
         user: this.config.wallet.publicKey,
