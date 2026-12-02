@@ -1,4 +1,11 @@
-export type ExitDecision = 'hold' | 'take-profit' | 'stop-loss' | 'timeout';
+export type ExitDecision =
+  | 'hold'
+  | 'take-profit'
+  | 'stop-loss'
+  | 'timeout'
+  | 'trailing-stop'
+  | 'max-hold'
+  | 'watchdog';
 
 export interface ExitState {
   solIn: bigint;
@@ -11,6 +18,20 @@ export interface ExitState {
   nowMs: number;
   graceMs: number;
   durationMs: number;
+  /** Highest quote seen after the trailing stop armed. */
+  peakQuoteSol?: bigint;
+  trailingActivatePct?: number;
+  trailingStopPct?: number;
+  extendMinPnlPct?: number;
+  maxHoldMs?: number;
+}
+
+export interface ExitResult {
+  decision: ExitDecision;
+  streak: number;
+  pnlBps: number;
+  peakQuoteSol: bigint;
+  extended: boolean;
 }
 
 export function pnlBps(solIn: bigint, quoteSol: bigint): number {
@@ -20,19 +41,27 @@ export function pnlBps(solIn: bigint, quoteSol: bigint): number {
   return Number(((quoteSol - solIn) * 10_000n) / solIn);
 }
 
+function pnlPoints(bps: number): number {
+  return bps / 100;
+}
+
 /**
- * Take profit and stop loss outrank the duration timeout, so a coin that is
- * already due to time out still sells for profit or for the stop.
- * Stop loss needs `confirmations` reads in a row, and only after `graceMs`.
- * A duration of 0 disables the timeout.
+ * Stop loss and an enabled take profit outrank the timeout.
+ * Take profit percent 0 disables the hard target.
+ * Once PnL reaches the trailing activation, a drop of `trailingStopPct` points from the peak sells.
+ * A timeout with PnL still above the extend floor becomes a hold until maxHoldMs, with the trailing stop live.
  */
-export function evaluateExit(state: ExitState): { decision: ExitDecision; streak: number; pnlBps: number } {
+export function evaluateExit(state: ExitState): ExitResult {
   const pnl = pnlBps(state.solIn, state.quoteSol);
   const age = state.nowMs - state.openedAtMs;
-  const take = state.solIn + (state.solIn * BigInt(Math.max(0, Math.floor(state.takeProfitPercent)))) / 100n;
-  if (state.quoteSol > take) {
-    return { decision: 'take-profit', streak: 0, pnlBps: pnl };
+  const activate = state.trailingActivatePct ?? 0;
+  const trailGap = state.trailingStopPct ?? 0;
+  let peak = state.peakQuoteSol ?? 0n;
+  const armed = activate > 0 && (peak > 0n || pnlPoints(pnl) >= activate);
+  if (armed && state.quoteSol > peak) {
+    peak = state.quoteSol;
   }
+  const peakBps = peak > 0n ? pnlBps(state.solIn, peak) : pnl;
 
   const loss = (state.solIn * BigInt(Math.max(0, Math.floor(state.stopLossPercent)))) / 100n;
   const stop = state.solIn - loss;
@@ -42,19 +71,39 @@ export function evaluateExit(state: ExitState): { decision: ExitDecision; streak
     streak = state.belowStopStreak + 1;
     const need = Math.max(1, state.confirmations);
     if (streak >= need) {
-      return { decision: 'stop-loss', streak, pnlBps: pnl };
+      return { decision: 'stop-loss', streak, pnlBps: pnl, peakQuoteSol: peak, extended: false };
     }
   }
 
-  if (state.durationMs > 0 && age >= state.durationMs) {
-    return { decision: 'timeout', streak, pnlBps: pnl };
+  if (state.takeProfitPercent > 0) {
+    const take = state.solIn + (state.solIn * BigInt(Math.floor(state.takeProfitPercent))) / 100n;
+    if (state.quoteSol > take) {
+      return { decision: 'take-profit', streak: 0, pnlBps: pnl, peakQuoteSol: peak, extended: false };
+    }
   }
-  return { decision: 'hold', streak, pnlBps: pnl };
+
+  if (armed && trailGap > 0 && pnlPoints(pnl) <= pnlPoints(peakBps) - trailGap) {
+    return { decision: 'trailing-stop', streak: 0, pnlBps: pnl, peakQuoteSol: peak, extended: false };
+  }
+
+  const maxHold = state.maxHoldMs ?? 0;
+  if (maxHold > 0 && age >= maxHold) {
+    return { decision: 'max-hold', streak, pnlBps: pnl, peakQuoteSol: peak, extended: true };
+  }
+
+  if (state.durationMs > 0 && age >= state.durationMs) {
+    const extendFloor = state.extendMinPnlPct ?? 0;
+    if (extendFloor > 0 && pnlPoints(pnl) >= extendFloor && (maxHold <= 0 || age < maxHold)) {
+      return { decision: 'hold', streak, pnlBps: pnl, peakQuoteSol: peak, extended: true };
+    }
+    return { decision: 'timeout', streak, pnlBps: pnl, peakQuoteSol: peak, extended: false };
+  }
+  return { decision: 'hold', streak, pnlBps: pnl, peakQuoteSol: peak, extended: false };
 }
 
 /**
- * A take-profit or stop-loss replaces a timeout that is still waiting to retry.
- * A stuck program error does not send again. One caller still has to hold the exit lock.
+ * A take-profit, stop-loss, or trailing stop replaces a timeout that is still waiting to retry.
+ * A watchdog sell always sends. A stuck program error does not send again.
  */
 export function exitShouldSend(input: {
   decision: ExitDecision;
@@ -63,6 +112,9 @@ export function exitShouldSend(input: {
   nextSellAtMs: number;
   stuck: boolean;
 }): 'send' | 'wait' | 'hold' {
+  if (input.decision === 'watchdog') {
+    return 'send';
+  }
   if (input.decision === 'hold') {
     return 'hold';
   }
@@ -70,7 +122,11 @@ export function exitShouldSend(input: {
     return 'wait';
   }
   const preemptsTimeout =
-    (input.decision === 'take-profit' || input.decision === 'stop-loss') && input.pending === 'timeout';
+    input.pending === 'timeout' &&
+    (input.decision === 'take-profit' ||
+      input.decision === 'stop-loss' ||
+      input.decision === 'trailing-stop' ||
+      input.decision === 'max-hold');
   if (input.nextSellAtMs > input.nowMs && !preemptsTimeout) {
     return 'wait';
   }

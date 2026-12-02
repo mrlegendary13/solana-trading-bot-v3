@@ -84,6 +84,11 @@ export interface BotConfig {
   minSellOutFeeMultiple: number;
   maxDustSells: number;
   maxSellFeesLamports: bigint;
+  entryConfirmDelayMs: number;
+  entryMaxDropPct: number;
+  reentryCooldownMs: number;
+  sellUnitPrice: number;
+  repeatLogMs: number;
 }
 
 export class Bot {
@@ -155,6 +160,10 @@ export class Bot {
         maxDustSells: config.maxDustSells,
         maxSellFeesLamports: config.maxSellFeesLamports,
         minSolReserveLamports: config.minSolReserveLamports,
+        entryConfirmDelayMs: config.entryConfirmDelayMs,
+        entryMaxDropPct: config.entryMaxDropPct,
+        reentryCooldownMs: config.reentryCooldownMs,
+        sellUnitPrice: config.sellUnitPrice,
       },
       this.positions,
       config.buyers,
@@ -176,6 +185,10 @@ export class Bot {
     maxDustSells: number;
     useWebsocket: boolean;
     dryRun: boolean;
+    trailingActivatePct: number;
+    trailingStopPct: number;
+    extendMinPnlPct: number;
+    maxHoldMs: number;
   }) {
     this.positionMonitor = new PositionMonitor(this.connection, this.pumpTrader, this.config.wallet.publicKey, config);
     this.positionMonitor.start();
@@ -205,6 +218,16 @@ export class Bot {
     }
 
     return true;
+  }
+
+  private readonly oneTokenLogAt = new Map<string, number>();
+
+  attachBlockhashCache(cache: import('./helpers/blockhash-cache').BlockhashCache) {
+    this.pumpTrader.attachBlockhashCache(cache);
+  }
+
+  sessionSummary(): string {
+    return this.pumpTrader.stats.summary();
   }
 
   private async reserveCoversBuy(mint: string): Promise<boolean> {
@@ -728,10 +751,16 @@ export class Bot {
     }
     const openPositions = this.positionMonitor?.openCount() ?? 0;
     if (this.openPositionMint !== null || this.sellExecutionCount > 0 || openPositions > 0) {
-      logger.debug(
-        { mint, holding: this.openPositionMint, openPositions },
-        'Skipping buy because one token at a time is on and a position is already open',
-      );
+      const every = Math.max(1_000, this.config.repeatLogMs || 60_000);
+      const last = this.oneTokenLogAt.get(mint) ?? 0;
+      if (Date.now() - last >= every) {
+        this.oneTokenLogAt.set(mint, Date.now());
+        logger.info(
+          { mint, holding: this.openPositionMint, openPositions },
+          'Skipping buy because one token at a time is on and a position is already open',
+        );
+      }
+      this.pumpTrader.stats.skip('one token at a time');
       return false;
     }
     return true;

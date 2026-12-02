@@ -87,7 +87,12 @@ Raydium pool-size, burn, and socials filters do not run on pump venues. Mint ren
 - `RPC_MAX_CONCURRENCY` — RPC calls in flight. Default `8`.
 - `RPC_HEAVY_INTERVAL_MS` — gap before `getProgramAccounts` and `getTokenLargestAccounts`. Default `40` (25 per second, the Developer `getProgramAccounts` cap).
 - `RPC_SEND_INTERVAL_MS` — gap between `sendTransaction` calls only. Default `200` (5 per second, the Developer send cap). Reads are not delayed by it.
-- `TAKE_PROFIT` / `STOP_LOSS` — percent from the quote spent.
+- `TAKE_PROFIT` / `STOP_LOSS` — percent from the quote spent. `TAKE_PROFIT=0` disables the hard target. The stop loss stays on.
+- `TRAILING_STOP_ACTIVATE_PCT` / `TRAILING_STOP_PCT` — after PnL reaches the activation percent, sell when it falls that many points from the peak. `TRAILING_STOP_ACTIVATE_PCT=0` disables the trailing stop.
+- `TIMEOUT_EXTEND_MIN_PNL_PCT` / `MAX_HOLD_MS` — at `PRICE_CHECK_DURATION`, a position still up by at least the extend percent is not sold. The trailing stop runs until `MAX_HOLD_MS`.
+- `ENTRY_CONFIRM_DELAY_MS` / `ENTRY_MAX_DROP_PCT` — wait and re-quote before a buy. Skip when the price dropped more than the percent, or when real SOL fell. `ENTRY_CONFIRM_DELAY_MS=0` disables the check.
+- `REENTRY_COOLDOWN_MS` — no buy of a mint that exited, on either venue, until this elapses. A stop-loss blocks that mint for the rest of the session.
+- `SELL_COMPUTE_UNIT_PRICE` — priority fee for sells, in micro-lamports. Defaults to twice `COMPUTE_UNIT_PRICE`.
 - `SELL_SLIPPAGE` — starting sell slippage percent.
 - `SELL_SLIPPAGE_STEP` — added on each failed sell, capped at 99 until the final attempt.
 

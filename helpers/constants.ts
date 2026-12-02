@@ -186,6 +186,21 @@ export const RPC_OUTAGE_WARN_MS = envNum('RPC_OUTAGE_WARN_MS', 60_000);
 export const WS_SILENCE_MS = envNum('WS_SILENCE_MS', 180_000);
 // Repeated per-position lines, such as a sell waiting to retry, log at most this often.
 export const REPEAT_LOG_MS = envNum('REPEAT_LOG_MS', 60_000);
+// No new buy of a mint that exited, on either venue, until this many milliseconds have passed.
+export const REENTRY_COOLDOWN_MS = envNum('REENTRY_COOLDOWN_MS', 1_800_000);
+// Wait and re-quote before a buy. 0 disables the momentum check.
+export const ENTRY_CONFIRM_DELAY_MS = envNum('ENTRY_CONFIRM_DELAY_MS', 1_500);
+// Skip the buy when the re-quoted price is this many percent below the first price.
+export const ENTRY_MAX_DROP_PCT = envNum('ENTRY_MAX_DROP_PCT', 5);
+// Arm the trailing stop after this PnL percent. 0 disables it.
+export const TRAILING_STOP_ACTIVATE_PCT = envNum('TRAILING_STOP_ACTIVATE_PCT', 15);
+// Sell when PnL falls this many points from the peak after the trailing stop arms.
+export const TRAILING_STOP_PCT = envNum('TRAILING_STOP_PCT', 10);
+// At the timeout, keep a winner and let the trailing stop work until MAX_HOLD_MS.
+export const TIMEOUT_EXTEND_MIN_PNL_PCT = envNum('TIMEOUT_EXTEND_MIN_PNL_PCT', 10);
+export const MAX_HOLD_MS = envNum('MAX_HOLD_MS', 600_000);
+// Priority fee for sells. Empty uses twice COMPUTE_UNIT_PRICE.
+export const SELL_COMPUTE_UNIT_PRICE = envNum('SELL_COMPUTE_UNIT_PRICE', COMPUTE_UNIT_PRICE * 2);
 
 const KNOWN_SETTINGS = new Set([
   'PRIVATE_KEY',
@@ -283,6 +298,14 @@ const KNOWN_SETTINGS = new Set([
   'RPC_OUTAGE_WARN_MS',
   'WS_SILENCE_MS',
   'REPEAT_LOG_MS',
+  'REENTRY_COOLDOWN_MS',
+  'ENTRY_CONFIRM_DELAY_MS',
+  'ENTRY_MAX_DROP_PCT',
+  'TRAILING_STOP_ACTIVATE_PCT',
+  'TRAILING_STOP_PCT',
+  'TIMEOUT_EXTEND_MIN_PNL_PCT',
+  'MAX_HOLD_MS',
+  'SELL_COMPUTE_UNIT_PRICE',
 ]);
 
 function failSetting(message: string): never {
@@ -352,6 +375,14 @@ for (const [name, value] of [
   ['RPC_OUTAGE_WARN_MS', RPC_OUTAGE_WARN_MS],
   ['WS_SILENCE_MS', WS_SILENCE_MS],
   ['REPEAT_LOG_MS', REPEAT_LOG_MS],
+  ['REENTRY_COOLDOWN_MS', REENTRY_COOLDOWN_MS],
+  ['ENTRY_CONFIRM_DELAY_MS', ENTRY_CONFIRM_DELAY_MS],
+  ['ENTRY_MAX_DROP_PCT', ENTRY_MAX_DROP_PCT],
+  ['TRAILING_STOP_ACTIVATE_PCT', TRAILING_STOP_ACTIVATE_PCT],
+  ['TRAILING_STOP_PCT', TRAILING_STOP_PCT],
+  ['TIMEOUT_EXTEND_MIN_PNL_PCT', TIMEOUT_EXTEND_MIN_PNL_PCT],
+  ['MAX_HOLD_MS', MAX_HOLD_MS],
+  ['SELL_COMPUTE_UNIT_PRICE', SELL_COMPUTE_UNIT_PRICE],
 ] as const) {
   if (!Number.isFinite(value) || value < 0) {
     failSetting(`${name} must be a number that is zero or greater`);

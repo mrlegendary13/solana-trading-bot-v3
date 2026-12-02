@@ -104,6 +104,14 @@ import {
   RPC_OUTAGE_WARN_MS,
   WS_SILENCE_MS,
   REPEAT_LOG_MS,
+  REENTRY_COOLDOWN_MS,
+  ENTRY_CONFIRM_DELAY_MS,
+  ENTRY_MAX_DROP_PCT,
+  TRAILING_STOP_ACTIVATE_PCT,
+  TRAILING_STOP_PCT,
+  TIMEOUT_EXTEND_MIN_PNL_PCT,
+  MAX_HOLD_MS,
+  SELL_COMPUTE_UNIT_PRICE,
 } from './helpers';
 import { version } from './package.json';
 import { WarpTransactionExecutor } from './transactions/warp-transaction-executor';
@@ -112,6 +120,7 @@ import { DryRunTransactionExecutor } from './transactions/dry-run-transaction-ex
 import { BuyerTracker, CreatorBlacklist } from './pump/tracking';
 import { limitConnection } from './helpers/rpc-limit';
 import { rpcFetch, setRpcOutageWarnMs } from './helpers/rpc-fetch';
+import { BlockhashCache } from './helpers/blockhash-cache';
 import { attachWebsocketLogs } from './helpers/rpc-socket';
 import { acquireProcessLock, ProcessLockError } from './helpers/process-lock';
 import { loadStaticPumpAccounts } from './pump/static-accounts';
@@ -210,6 +219,13 @@ function printDetails(wallet: Keypair, quoteToken: Token, bot: Bot) {
   logger.info(`Take profit: ${botConfig.takeProfit}%`);
   logger.info(`Stop loss: ${botConfig.stopLoss}%`);
   logger.info(`Stop loss grace: ${SL_GRACE_MS} ms`);
+  logger.info(`Stop loss confirmations: ${SL_CONFIRMATIONS}`);
+  logger.info(`Take profit 0 disables the hard target`);
+  logger.info(`Trailing stop activates at ${TRAILING_STOP_ACTIVATE_PCT}% and sells ${TRAILING_STOP_PCT} points off the peak`);
+  logger.info(`Timeout extends above ${TIMEOUT_EXTEND_MIN_PNL_PCT}% until ${MAX_HOLD_MS} ms`);
+  logger.info(`Entry confirm delay: ${ENTRY_CONFIRM_DELAY_MS} ms, max drop ${ENTRY_MAX_DROP_PCT}%`);
+  logger.info(`Re-entry cooldown: ${REENTRY_COOLDOWN_MS} ms`);
+  logger.info(`Sell compute unit price: ${SELL_COMPUTE_UNIT_PRICE}`);
   logger.info(`Min sell out fee multiple: ${MIN_SELL_OUT_FEE_MULTIPLE}`);
   logger.info(`Max dust sells: ${MAX_DUST_SELLS}`);
   logger.info(`Min SOL reserve: ${MIN_SOL_RESERVE} SOL`);
@@ -398,11 +414,23 @@ const runListener = async () => {
     minSellOutFeeMultiple: MIN_SELL_OUT_FEE_MULTIPLE,
     maxDustSells: MAX_DUST_SELLS,
     maxSellFeesLamports: solLamports(MAX_POSITION_SELL_FEES_SOL),
+    entryConfirmDelayMs: ENTRY_CONFIRM_DELAY_MS,
+    entryMaxDropPct: ENTRY_MAX_DROP_PCT,
+    reentryCooldownMs: REENTRY_COOLDOWN_MS,
+    sellUnitPrice: SELL_COMPUTE_UNIT_PRICE,
+    repeatLogMs: REPEAT_LOG_MS,
     staticGlobal:
       ENABLE_PUMPFUN || ENABLE_PUMPSWAP ? (await loadStaticPumpAccounts(connection, staticCache)).global : null,
   };
 
   const bot = new Bot(connection, marketCache, poolCache, txExecutor, botConfig);
+  const blockhashes = new BlockhashCache(connection);
+  blockhashes.start();
+  bot.attachBlockhashCache(blockhashes);
+  const logSession = () => logger.info(bot.sessionSummary());
+  const sessionTimer = setInterval(logSession, 600_000);
+  sessionTimer.unref?.();
+  process.on('beforeExit', logSession);
   const valid = await bot.validate();
 
   if (!valid) {
@@ -425,6 +453,10 @@ const runListener = async () => {
       maxDustSells: MAX_DUST_SELLS,
       useWebsocket: PRICE_CHECK_WEBSOCKET,
       dryRun: DRY_RUN,
+      trailingActivatePct: TRAILING_STOP_ACTIVATE_PCT,
+      trailingStopPct: TRAILING_STOP_PCT,
+      extendMinPnlPct: TIMEOUT_EXTEND_MIN_PNL_PCT,
+      maxHoldMs: MAX_HOLD_MS,
     });
   }
 

@@ -55,6 +55,11 @@ import {
 } from './quotes';
 import { QualityConfig, checkTokenQuality } from './quality';
 import { DryRunBalances } from './dry-run-balance';
+import { spotPrice, entryMomentumReason } from './entry-check';
+import { ReentryBook } from './reentry';
+import { SellAccountCache } from './sell-accounts';
+import { SessionStats } from './session-stats';
+import { BlockhashCache } from '../helpers/blockhash-cache';
 import { bundleBuyThenSell, dryRunSellableTokens, pumpFundingInstructions, pumpSwapFundingInstructions } from './round-trip';
 import { SessionRejects } from './reject-cache';
 import { cappedSellQuote, sellCoversCost, shouldAbandonPosition, transactionCostLamports } from './sell-guard';
@@ -90,6 +95,10 @@ export interface PumpTradeConfig {
   maxDustSells: number;
   maxSellFeesLamports: bigint;
   minSolReserveLamports: bigint;
+  entryConfirmDelayMs: number;
+  entryMaxDropPct: number;
+  reentryCooldownMs: number;
+  sellUnitPrice: number;
 }
 
 interface BuiltTransaction {
@@ -111,6 +120,12 @@ export class PumpTrader {
   private readonly dryRunBalances = new DryRunBalances();
   private readonly dryRunFunding = new Map<string, (tokens: bigint) => TransactionInstruction[]>();
   private readonly identicalSells = new Map<string, { key: string; count: number }>();
+  private readonly reentry = new ReentryBook();
+  private readonly sellAccounts = new SellAccountCache();
+  private readonly firstSeen = new Map<string, number>();
+  private readonly entrySnap = new Map<string, { seenAt: number; firstPrice: bigint; decisionPrice: bigint }>();
+  private blockhashes?: BlockhashCache;
+  readonly stats = new SessionStats();
 
   constructor(
     private readonly connection: Connection,
@@ -132,7 +147,10 @@ export class PumpTrader {
     creator: PublicKey;
   } | null> {
     const mint = event.mint.toBase58();
-    if (this.skipRejected(mint)) {
+    if (!this.firstSeen.has(mint)) {
+      this.firstSeen.set(mint, Date.now());
+    }
+    if (this.skipRejected(mint) || this.blockReentry(mint)) {
       return null;
     }
     if (!isSolQuoteMint(event.quoteMint)) {
@@ -275,6 +293,11 @@ export class PumpTrader {
       );
       return null;
     }
+    if (!(await this.confirmPumpEntry(event.mint))) {
+      return null;
+    }
+    this.sellStats.delete(mint);
+    this.identicalSells.delete(mint);
     const position: PumpPosition = {
       venue: 'pump',
       mint: event.mint,
@@ -323,7 +346,26 @@ export class PumpTrader {
     if (this.config.dryRun) {
       this.rememberPumpFunding(mint, event.mint, tokenProgram, recipient, tokensOut);
     }
-    logger.info({ mint, creator: event.creator.toBase58(), tokensOut: tokensOut.toString() }, 'Pump buy transaction confirmed');
+    logger.info(
+      {
+        mint,
+        creator: event.creator.toBase58(),
+        tokensOut: tokensOut.toString(),
+        ...this.entryFields(mint),
+      },
+      'Pump buy transaction confirmed',
+    );
+    this.rememberSellAccounts(
+      mint,
+      pumpSellIx({
+        user: this.config.wallet.publicKey,
+        mint: event.mint,
+        baseTokenProgram: tokenProgram,
+        amount: 1n,
+        minQuoteOut: 0n,
+        buybackFeeRecipient: recipient,
+      }),
+    );
     return { tokensOut, solIn: filled?.solIn, position };
   }
 
@@ -342,7 +384,10 @@ export class PumpTrader {
       return null;
     }
     const mint = oriented.tokenMint.toBase58();
-    if (this.skipRejected(mint)) {
+    if (!this.firstSeen.has(mint)) {
+      this.firstSeen.set(mint, Date.now());
+    }
+    if (this.skipRejected(mint) || this.blockReentry(mint)) {
       return null;
     }
     if (!oriented.tokenIsBase) {
@@ -479,6 +524,11 @@ export class PumpTrader {
       );
       return null;
     }
+    if (!(await this.confirmPoolEntry(position))) {
+      return null;
+    }
+    this.sellStats.delete(mint);
+    this.identicalSells.delete(mint);
     this.positions.set(position);
     const tokenProgram = position.tokenIsBase ? position.baseTokenProgram : position.quoteTokenProgram;
     const attempt = await this.execute(mint, 'buy', async (slippage) => {
@@ -544,7 +594,38 @@ export class PumpTrader {
     if (this.config.dryRun) {
       this.rememberPumpSwapFunding(mint, position, buybackAta, tokensOut);
     }
-    logger.info({ mint, tokensOut: tokensOut.toString() }, 'PumpSwap buy transaction confirmed');
+    logger.info({ mint, tokensOut: tokensOut.toString(), ...this.entryFields(mint) }, 'PumpSwap buy transaction confirmed');
+    const tokenIsBase = position.tokenIsBase;
+    this.rememberSellAccounts(
+      mint,
+      tokenIsBase
+        ? pumpSwapSellIx({
+            user: this.config.wallet.publicKey,
+            pool: position.pool,
+            baseMint: position.baseMint,
+            quoteMint: position.quoteMint,
+            poolBase: position.poolBaseTokenAccount,
+            poolQuote: position.poolQuoteTokenAccount,
+            baseTokenProgram: position.baseTokenProgram,
+            quoteTokenProgram: position.quoteTokenProgram,
+            baseAmountIn: 1n,
+            minQuoteOut: 0n,
+            buybackQuoteAta: buybackAta,
+          })
+        : pumpSwapBuyIx({
+            user: this.config.wallet.publicKey,
+            pool: position.pool,
+            baseMint: position.baseMint,
+            quoteMint: position.quoteMint,
+            poolBase: position.poolBaseTokenAccount,
+            poolQuote: position.poolQuoteTokenAccount,
+            baseTokenProgram: position.baseTokenProgram,
+            quoteTokenProgram: position.quoteTokenProgram,
+            spendableQuoteIn: 1n,
+            minBaseOut: 0n,
+            buybackQuoteAta: buybackAta,
+          }),
+    );
     return { tokensOut, solIn: filled?.solIn, position };
   }
 
@@ -894,15 +975,19 @@ export class PumpTrader {
         return false;
       }
       const funding = this.config.dryRun ? this.dryRunFunding.get(mintText) : undefined;
-      const body = funding ? bundleBuyThenSell(funding(planned.covered), planned.instructions) : planned.instructions;
+      const rawBody = funding ? bundleBuyThenSell(funding(planned.covered), planned.instructions) : planned.instructions;
+      const body = rawBody.map((ix) => this.sellAccounts.apply(mintText, ix));
       const units = Math.min(1_400_000, Math.max(400_000, 60_000 * body.length + 40_000));
-      const built = await this.compile([
-        ...this.priorityFeeIxs(units),
-        ...body,
-        ...(planned.close && this.config.closeEmptyTokenAccounts && !funding
-          ? [closeBaseAtaIx(mint, this.config.wallet.publicKey, tokenProgram)]
-          : []),
-      ]);
+      const built = await this.compile(
+        [
+          ...this.priorityFeeIxs(units, true),
+          ...body,
+          ...(planned.close && this.config.closeEmptyTokenAccounts && !funding
+            ? [closeBaseAtaIx(mint, this.config.wallet.publicKey, tokenProgram)]
+            : []),
+        ],
+        true,
+      );
       logger.info(
         { mint: mintText, tokens: planned.covered.toString(), slippage, bundled: Boolean(funding) },
         `Send sell transaction (${failures + 1}/${max})`,
@@ -1040,8 +1125,11 @@ export class PumpTrader {
     return { ok: false };
   }
 
-  private async compile(instructions: TransactionInstruction[]): Promise<BuiltTransaction> {
-    const blockhash = await this.connection.getLatestBlockhash(this.connection.commitment);
+  private async compile(instructions: TransactionInstruction[], sell = false): Promise<BuiltTransaction> {
+    const blockhash =
+      sell && this.blockhashes
+        ? await this.blockhashes.get()
+        : await this.connection.getLatestBlockhash(this.connection.commitment);
     const message = new TransactionMessage({
       payerKey: this.config.wallet.publicKey,
       recentBlockhash: blockhash.blockhash,
@@ -1052,9 +1140,10 @@ export class PumpTrader {
     return { transaction, blockhash };
   }
 
-  private priorityFeeIxs(units = Math.max(this.config.unitLimit, 250_000)) {
+  private priorityFeeIxs(units = Math.max(this.config.unitLimit, 250_000), sell = false) {
+    const price = sell ? this.config.sellUnitPrice : this.config.unitPrice;
     return [
-      ComputeBudgetProgram.setComputeUnitPrice({ microLamports: this.config.unitPrice }),
+      ComputeBudgetProgram.setComputeUnitPrice({ microLamports: price }),
       ComputeBudgetProgram.setComputeUnitLimit({ units }),
     ];
   }
@@ -1153,6 +1242,128 @@ export class PumpTrader {
       logger.debug({ mint: mint.toBase58(), error }, 'Could not read the buy fill. Entry falls back to the quote.');
       return null;
     }
+  }
+
+  attachBlockhashCache(cache: BlockhashCache) {
+    this.blockhashes = cache;
+  }
+
+  noteClosed(mint: string, reason: string, pnlLamports: bigint) {
+    this.reentry.noteExit(mint, Date.now(), reason);
+    this.stats.close(pnlLamports);
+    if (reason === 'stop-loss') {
+      this.rejects.block(mint, 'stop-loss this session');
+    }
+    this.sellStats.delete(mint);
+    this.identicalSells.delete(mint);
+    this.sellAccounts.drop(mint);
+  }
+
+  private async confirmPumpEntry(mint: PublicKey): Promise<boolean> {
+    const seenAt = this.firstSeen.get(mint.toBase58()) ?? Date.now();
+    return this.confirmEntry(mint.toBase58(), seenAt, async () => {
+      const live = await this.readCurve(mint);
+      if (!live) {
+        return null;
+      }
+      return {
+        price: spotPrice(live.virtualQuoteReserves, live.virtualTokenReserves),
+        real: live.realQuoteReserves,
+      };
+    });
+  }
+
+  private async confirmPoolEntry(position: PumpSwapPosition): Promise<boolean> {
+    const mint = position.mint.toBase58();
+    const seenAt = this.firstSeen.get(mint) ?? Date.now();
+    return this.confirmEntry(mint, seenAt, async () => {
+      const reserves = await this.poolReserves(
+        position.poolBaseTokenAccount,
+        position.poolQuoteTokenAccount,
+        position.virtualQuoteReserves,
+      );
+      if (!reserves) {
+        return null;
+      }
+      return {
+        price: position.tokenIsBase
+          ? spotPrice(reserves.quote, reserves.base)
+          : spotPrice(reserves.base, reserves.quote),
+        real: position.tokenIsBase ? reserves.realQuote : reserves.realBase,
+      };
+    });
+  }
+
+  private async confirmEntry(
+    mint: string,
+    seenAt: number,
+    read: () => Promise<{ price: bigint; real: bigint } | null>,
+  ): Promise<boolean> {
+    const first = await read();
+    if (!first) {
+      logger.info({ mint }, `Skipping ${mint}: could not read the entry price`);
+      this.stats.skip('entry price unreadable');
+      return false;
+    }
+    const delay = Math.max(0, this.config.entryConfirmDelayMs);
+    if (delay > 0) {
+      await sleep(delay);
+    }
+    const decision = delay > 0 ? await read() : first;
+    if (!decision) {
+      logger.info({ mint }, `Skipping ${mint}: could not re-quote the entry`);
+      this.stats.skip('entry requote failed');
+      return false;
+    }
+    const reason = entryMomentumReason({
+      enabled: delay > 0,
+      firstPrice: first.price,
+      decisionPrice: decision.price,
+      firstReal: first.real,
+      decisionReal: decision.real,
+      maxDropPct: this.config.entryMaxDropPct,
+    });
+    this.entrySnap.set(mint, { seenAt, firstPrice: first.price, decisionPrice: decision.price });
+    if (reason) {
+      logger.info(
+        {
+          mint,
+          firstSeenPrice: first.price.toString(),
+          decisionPrice: decision.price.toString(),
+          msFromFirstSeen: Date.now() - seenAt,
+        },
+        `Skipping ${mint}: ${reason}`,
+      );
+      this.stats.skip(reason);
+      return false;
+    }
+    return true;
+  }
+
+  private entryFields(mint: string) {
+    const snap = this.entrySnap.get(mint);
+    if (!snap) {
+      return {};
+    }
+    return {
+      firstSeenPrice: snap.firstPrice.toString(),
+      decisionPrice: snap.decisionPrice.toString(),
+      msFromFirstSeen: Date.now() - snap.seenAt,
+    };
+  }
+
+  private rememberSellAccounts(mint: string, ix: TransactionInstruction) {
+    this.sellAccounts.save(mint, ix);
+  }
+
+  private blockReentry(mint: string): boolean {
+    const reason = this.reentry.blockReason(mint, Date.now(), this.config.reentryCooldownMs);
+    if (!reason) {
+      return false;
+    }
+    logger.info({ mint }, `Skipping ${mint}: ${reason}`);
+    this.stats.skip(reason);
+    return true;
   }
 
   rejection(mint: string): string | undefined {

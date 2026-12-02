@@ -12,6 +12,7 @@ import { PumpPosition, PumpSwapPosition } from './positions';
 import { quoteBondingCurveSell, quotePumpSwapBuy, quotePumpSwapSell } from './quotes';
 import { cappedSellQuote } from './sell-guard';
 import { ExitLock } from './exit-lock';
+import { positionId } from './reentry';
 import { BONDING_CURVE_CREATOR_FEE_BPS, BONDING_CURVE_PROTOCOL_FEE_BPS, isSolQuoteMint, PUMPSWAP_CREATOR_FEE_BPS, PUMPSWAP_LP_FEE_BPS, PUMPSWAP_PROTOCOL_FEE_BPS } from './constants';
 
 export interface MonitorConfig {
@@ -28,6 +29,10 @@ export interface MonitorConfig {
   maxDustSells: number;
   useWebsocket: boolean;
   dryRun: boolean;
+  trailingActivatePct: number;
+  trailingStopPct: number;
+  extendMinPnlPct: number;
+  maxHoldMs: number;
 }
 
 interface Watched {
@@ -49,6 +54,11 @@ interface Watched {
   pendingExit: ExitDecision | null;
   stuck: boolean;
   stuckReal: bigint;
+  id: string;
+  peakQuote: bigint;
+  lastQuote: bigint;
+  extended: boolean;
+  exitAttempted: boolean;
 }
 
 const FILE = path.join(process.cwd(), 'data', 'positions.json');
@@ -98,12 +108,14 @@ export class PositionMonitor {
     pump?: PumpPosition;
     swap?: PumpSwapPosition;
   }) {
+    const openedAtMs = Date.now();
+    const venue = input.swap ? 'pumpswap' : 'pump';
     const row: Watched = {
       mint: input.mint,
       tokenProgram: input.tokenProgram,
       tokens: input.tokens,
       solIn: input.solIn > 0n ? input.solIn : 1n,
-      openedAtMs: Date.now(),
+      openedAtMs,
       streak: 0,
       pump: input.pump,
       swap: input.swap,
@@ -117,6 +129,11 @@ export class PositionMonitor {
       pendingExit: null,
       stuck: false,
       stuckReal: 0n,
+      id: positionId(input.mint.toBase58(), venue, openedAtMs),
+      peakQuote: 0n,
+      lastQuote: input.solIn > 0n ? input.solIn : 1n,
+      extended: false,
+      exitAttempted: false,
     };
     this.watched.set(input.mint.toBase58(), row);
     this.persist();
@@ -163,12 +180,14 @@ export class PositionMonitor {
       return;
     }
     const solIn = marked;
+    const openedAtMs = Date.now();
+    const venue = pool && (!curve || curve.complete) ? 'pumpswap' : 'pump';
     const row: Watched = {
       mint,
       tokenProgram,
       tokens,
       solIn,
-      openedAtMs: Date.now(),
+      openedAtMs,
       streak: 0,
       selling: false,
       nextSellAtMs: 0,
@@ -180,6 +199,11 @@ export class PositionMonitor {
       pendingExit: null,
       stuck: false,
       stuckReal: 0n,
+      id: positionId(key, venue, openedAtMs),
+      peakQuote: 0n,
+      lastQuote: solIn,
+      extended: false,
+      exitAttempted: false,
     };
     if (pool && (!curve || curve.complete)) {
       row.swap = swapFromPool(mint, poolPk, pool, tokenProgram);
@@ -251,10 +275,29 @@ export class PositionMonitor {
         nowMs: Date.now(),
         graceMs: this.config.graceMs,
         durationMs: this.config.priceCheckDurationMs,
+        peakQuoteSol: row.peakQuote,
+        trailingActivatePct: this.config.trailingActivatePct,
+        trailingStopPct: this.config.trailingStopPct,
+        extendMinPnlPct: this.config.extendMinPnlPct,
+        maxHoldMs: this.config.maxHoldMs,
       });
       row.streak = decision.streak;
-      const pnlPercent = (decision.pnlBps / 100).toFixed(2);
+      row.peakQuote = decision.peakQuoteSol;
+      row.lastQuote = quote.sol;
+      if (decision.extended) {
+        row.extended = true;
+      }
       const now = Date.now();
+      const deadline = row.extended ? this.config.maxHoldMs : this.config.priceCheckDurationMs;
+      let exitDecision = decision.decision;
+      if (!row.exitAttempted && deadline > 0 && now - row.openedAtMs > deadline + 30_000) {
+        exitDecision = 'watchdog';
+        logger.error(
+          { mint, position: row.id, ageMs: now - row.openedAtMs, deadlineMs: deadline },
+          'Watchdog: position is past the price-check window with no exit attempt. Forcing a sell.',
+        );
+      }
+      const pnlPercent = (decision.pnlBps / 100).toFixed(2);
       const pnlEvery = Math.max(0, this.config.pnlLogIntervalMs);
       if (pnlEvery > 0 && now - row.lastPnlLogMs >= pnlEvery) {
         row.lastPnlLogMs = now;
@@ -263,14 +306,14 @@ export class PositionMonitor {
           'Position PnL',
         );
       }
-      if (decision.decision === 'hold') {
+      if (exitDecision === 'hold') {
         return;
       }
       if (row.stuck && (quote.real !== row.stuckReal || now >= row.nextSellAtMs)) {
         row.stuck = false;
       }
       const action = exitShouldSend({
-        decision: decision.decision,
+        decision: exitDecision,
         pending: row.pendingExit,
         nowMs: now,
         nextSellAtMs: row.nextSellAtMs,
@@ -283,17 +326,17 @@ export class PositionMonitor {
             ? 'Exit is due, but the sell is stuck on a program error and will not be resent unchanged.'
             : 'Exit is due, but the last sell is still in its retry wait.',
           {
-            reason: decision.decision,
+            reason: exitDecision,
             pnlPercent,
             retryInMs: Math.max(0, row.nextSellAtMs - now),
           },
         );
         return;
       }
-      if (row.holdForGrowth && quote.real <= row.lastRealLamports && decision.decision === 'timeout') {
+      if (row.holdForGrowth && quote.real <= row.lastRealLamports && exitDecision === 'timeout') {
         row.quietSkips += 1;
         if (this.config.maxDustSells > 0 && row.quietSkips >= this.config.maxDustSells) {
-          if (!this.exitLock.tryEnter(mint)) {
+          if (!this.exitLock.tryEnter(row.id)) {
             return;
           }
           try {
@@ -303,7 +346,7 @@ export class PositionMonitor {
             );
             this.forget(mint, 'abandoned');
           } finally {
-            this.exitLock.finish(mint, true);
+            this.exitLock.finish(row.id, true);
           }
           return;
         }
@@ -315,23 +358,28 @@ export class PositionMonitor {
         });
         return;
       }
-      if (!this.exitLock.tryEnter(mint)) {
+      if (!this.exitLock.tryEnter(row.id)) {
         return;
       }
       let closed = false;
       try {
         logger.info(
-          { mint, reason: decision.decision, pnlPercent, valueSol: solToString(quote.sol), entrySol: solToString(row.solIn) },
-          decision.decision === 'take-profit'
+          { mint, reason: exitDecision, pnlPercent, valueSol: solToString(quote.sol), entrySol: solToString(row.solIn) },
+          exitDecision === 'take-profit'
             ? 'Take profit triggered. Sending the sell.'
-            : decision.decision === 'stop-loss'
+            : exitDecision === 'stop-loss'
               ? 'Stop loss triggered. Sending the sell.'
-              : 'Price check timed out. Sending the sell.',
+              : exitDecision === 'trailing-stop'
+                ? 'Trailing stop triggered. Sending the sell.'
+                : exitDecision === 'watchdog'
+                  ? 'Watchdog triggered. Sending the sell.'
+                  : 'Price check timed out. Sending the sell.',
         );
-        row.pendingExit = decision.decision;
-        closed = await this.sell(row, decision.decision, quote.real);
+        row.exitAttempted = true;
+        row.pendingExit = exitDecision;
+        closed = await this.sell(row, exitDecision, quote.real);
       } finally {
-        this.exitLock.finish(mint, closed);
+        this.exitLock.finish(row.id, closed);
       }
     } catch (error) {
       if (isTransientRpcError(error)) {
@@ -483,7 +531,8 @@ export class PositionMonitor {
   }
 
   private forget(mint: string, reason: string) {
-    if (!this.watched.has(mint)) {
+    const row = this.watched.get(mint);
+    if (!row) {
       return;
     }
     const sub = this.subs.get(mint);
@@ -493,9 +542,24 @@ export class PositionMonitor {
     }
     this.watched.delete(mint);
     this.persist();
-    if (reason !== 'abandoned' && reason !== 'unsimulatable') {
-      logger.info({ mint, reason }, 'Position closed');
-    }
+    const solOut = row.lastQuote;
+    const pnlLamports = solOut - row.solIn;
+    const pnlPct = row.solIn > 0n ? (Number(pnlLamports) * 100) / Number(row.solIn) : 0;
+    const peakPct = row.solIn > 0n ? (Number(row.peakQuote - row.solIn) * 100) / Number(row.solIn) : 0;
+    logger.info(
+      {
+        mint,
+        position: row.id,
+        reason,
+        solIn: solToString(row.solIn),
+        solOut: solToString(solOut),
+        pnlPct: pnlPct.toFixed(2),
+        peakPnlPct: peakPct.toFixed(2),
+        holdMs: Date.now() - row.openedAtMs,
+      },
+      'Position closed',
+    );
+    this.trader.noteClosed(mint, reason, pnlLamports);
   }
 
   private persist() {

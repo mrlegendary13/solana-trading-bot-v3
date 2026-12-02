@@ -4,12 +4,15 @@
  */
 export function stickyRejectReason(message: string): string | null {
   const text = message.toLowerCase();
+  if (text.includes('mayhem')) {
+    return 'mayhem mode';
+  }
   if (
     text.includes('creator initial buy') ||
     text.includes('bundled launch') ||
     text.includes('creator has launched') ||
-    text.includes('mayhem') ||
-    text.includes('rugcheck')
+    text.includes('rugcheck') ||
+    text.includes('stop-loss this session')
   ) {
     return message;
   }
@@ -28,6 +31,12 @@ export class SessionRejects {
       this.reasons.set(mint, sticky);
     }
     return true;
+  }
+
+  block(mint: string, reason: string) {
+    if (!this.reasons.has(mint)) {
+      this.reasons.set(mint, reason);
+    }
   }
 
   reason(mint: string): string | undefined {
