@@ -7,9 +7,25 @@ import { PUMP_AMM_PROGRAM_ID, PUMP_PROGRAM_ID, orientSolPair } from '../pump/con
 import { decodeProgramDataLogs, parseCreateEvent, parseCreatePoolEvent, parseTradeEvent } from '../pump/events';
 import { BuyerTracker } from '../pump/tracking';
 import { logger } from '../helpers/logger';
+import { reconnectWebsocket } from '../helpers/rpc-socket';
+
+type ListenerConfig = {
+  walletPublicKey: PublicKey;
+  quoteToken: Token;
+  autoSell: boolean;
+  cacheNewMarkets: boolean;
+  enableRaydium: boolean;
+  enablePumpfun: boolean;
+  enablePumpswap: boolean;
+};
 
 export class Listeners extends EventEmitter {
   private subscriptions: number[] = [];
+  private startedConfig?: ListenerConfig;
+  private lastEventMs = Date.now();
+  private watchdog?: NodeJS.Timeout;
+  private silenceMs = 180_000;
+  private reconnecting = false;
 
   constructor(
     private readonly connection: Connection,
@@ -18,15 +34,8 @@ export class Listeners extends EventEmitter {
     super();
   }
 
-  public async start(config: {
-    walletPublicKey: PublicKey;
-    quoteToken: Token;
-    autoSell: boolean;
-    cacheNewMarkets: boolean;
-    enableRaydium: boolean;
-    enablePumpfun: boolean;
-    enablePumpswap: boolean;
-  }) {
+  public async start(config: ListenerConfig) {
+    this.startedConfig = config;
     if (config.enableRaydium && config.cacheNewMarkets) {
       const openBookSubscription = await this.subscribeToOpenBookMarkets(config);
       this.subscriptions.push(openBookSubscription);
@@ -61,6 +70,7 @@ export class Listeners extends EventEmitter {
     return this.connection.onProgramAccountChange(
       MAINNET_PROGRAM_ID.OPENBOOK_MARKET,
       async (updatedAccountInfo) => {
+        this.markActivity();
         this.emit('market', updatedAccountInfo);
       },
       this.connection.commitment,
@@ -80,6 +90,7 @@ export class Listeners extends EventEmitter {
     return this.connection.onProgramAccountChange(
       MAINNET_PROGRAM_ID.AmmV4,
       async (updatedAccountInfo) => {
+        this.markActivity();
         this.emit('pool', updatedAccountInfo);
       },
       this.connection.commitment,
@@ -111,6 +122,7 @@ export class Listeners extends EventEmitter {
     return this.connection.onLogs(
       PUMP_PROGRAM_ID,
       (logs, ctx) => {
+        this.markActivity();
         if (logs.err) {
           return;
         }
@@ -144,6 +156,7 @@ export class Listeners extends EventEmitter {
     return this.connection.onLogs(
       PUMP_AMM_PROGRAM_ID,
       (logs, ctx) => {
+        this.markActivity();
         if (logs.err) {
           return;
         }
@@ -186,11 +199,54 @@ export class Listeners extends EventEmitter {
     return this.connection.onProgramAccountChange(
       programId,
       async (updatedAccountInfo) => {
+        this.markActivity();
         this.emit('wallet', updatedAccountInfo);
       },
       this.connection.commitment,
       filters,
     );
+  }
+
+  /** Warns and resubscribes when the socket stays quiet. Pump creates are frequent, so a long gap means the socket is dead. */
+  armWatchdog(silenceMs: number) {
+    this.silenceMs = Math.max(5_000, silenceMs);
+    this.lastEventMs = Date.now();
+    if (this.watchdog) {
+      clearInterval(this.watchdog);
+    }
+    const every = Math.min(30_000, this.silenceMs);
+    this.watchdog = setInterval(() => {
+      const quietMs = Date.now() - this.lastEventMs;
+      if (quietMs < this.silenceMs || !this.startedConfig || this.reconnecting) {
+        return;
+      }
+      logger.warn({ quietMs }, 'No websocket events arrived. Reconnecting the subscriptions.');
+      this.lastEventMs = Date.now();
+      void this.reconnect();
+    }, every);
+    this.watchdog.unref?.();
+  }
+
+  private markActivity() {
+    this.lastEventMs = Date.now();
+  }
+
+  private async reconnect() {
+    if (this.reconnecting || !this.startedConfig) {
+      return;
+    }
+    this.reconnecting = true;
+    try {
+      reconnectWebsocket(this.connection);
+      const config = this.startedConfig;
+      await this.stop();
+      await this.start(config);
+      logger.info('RPC websocket subscriptions restarted');
+    } catch (error) {
+      logger.error({ error }, 'Websocket reconnect failed. The watchdog will try again.');
+    } finally {
+      this.reconnecting = false;
+    }
   }
 
   public async stop() {

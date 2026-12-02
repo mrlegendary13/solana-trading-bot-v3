@@ -170,6 +170,23 @@ export const RUGCHECK_MAX_SCORE = envNum('RUGCHECK_MAX_SCORE', 1000);
 export const RUGCHECK_TIMEOUT_MS = envNum('RUGCHECK_TIMEOUT_MS', 8000);
 export const RUGCHECK_FAIL_OPEN = envBool('RUGCHECK_FAIL_OPEN', true);
 
+// A sell whose expected SOL is below this multiple of the transaction cost is not sent.
+export const MIN_SELL_OUT_FEE_MULTIPLE = envNum('MIN_SELL_OUT_FEE_MULTIPLE', 2);
+// Consecutive dust or partial sells before the position is abandoned. 0 disables the count.
+export const MAX_DUST_SELLS = envNum('MAX_DUST_SELLS', 3);
+// Fees spent on one position, in SOL, before it is abandoned. 0 disables the cap.
+export const MAX_POSITION_SELL_FEES_SOL = envNum('MAX_POSITION_SELL_FEES_SOL', 0.002);
+// Recovered token accounts worth less than this, in real SOL, are not watched.
+export const MIN_RECOVERED_VALUE_SOL = envNum('MIN_RECOVERED_VALUE_SOL', 0.01);
+// SOL left untouched by buys so sells can pay fees and rent.
+export const MIN_SOL_RESERVE = envNum('MIN_SOL_RESERVE', 0.03);
+// One warning after the RPC has been unreachable for this long. Further failures stay quiet.
+export const RPC_OUTAGE_WARN_MS = envNum('RPC_OUTAGE_WARN_MS', 60_000);
+// Reconnect the websocket if no event arrives for this long.
+export const WS_SILENCE_MS = envNum('WS_SILENCE_MS', 180_000);
+// Repeated per-position lines, such as a sell waiting to retry, log at most this often.
+export const REPEAT_LOG_MS = envNum('REPEAT_LOG_MS', 60_000);
+
 const KNOWN_SETTINGS = new Set([
   'PRIVATE_KEY',
   'COMMITMENT_LEVEL',
@@ -258,6 +275,14 @@ const KNOWN_SETTINGS = new Set([
   'RUGCHECK_MAX_SCORE',
   'RUGCHECK_TIMEOUT_MS',
   'RUGCHECK_FAIL_OPEN',
+  'MIN_SELL_OUT_FEE_MULTIPLE',
+  'MAX_DUST_SELLS',
+  'MAX_POSITION_SELL_FEES_SOL',
+  'MIN_RECOVERED_VALUE_SOL',
+  'MIN_SOL_RESERVE',
+  'RPC_OUTAGE_WARN_MS',
+  'WS_SILENCE_MS',
+  'REPEAT_LOG_MS',
 ]);
 
 function failSetting(message: string): never {
@@ -315,6 +340,22 @@ if (!Number.isFinite(COMPUTE_UNIT_PRICE) || COMPUTE_UNIT_PRICE < 0) {
 }
 if (!Number.isFinite(Number(QUOTE_AMOUNT)) || Number(QUOTE_AMOUNT) <= 0) {
   failSetting('QUOTE_AMOUNT must be a positive number');
+}
+if (!Number.isFinite(MIN_SELL_OUT_FEE_MULTIPLE) || MIN_SELL_OUT_FEE_MULTIPLE < 1) {
+  failSetting('MIN_SELL_OUT_FEE_MULTIPLE must be a number that is 1 or greater');
+}
+for (const [name, value] of [
+  ['MAX_DUST_SELLS', MAX_DUST_SELLS],
+  ['MAX_POSITION_SELL_FEES_SOL', MAX_POSITION_SELL_FEES_SOL],
+  ['MIN_RECOVERED_VALUE_SOL', MIN_RECOVERED_VALUE_SOL],
+  ['MIN_SOL_RESERVE', MIN_SOL_RESERVE],
+  ['RPC_OUTAGE_WARN_MS', RPC_OUTAGE_WARN_MS],
+  ['WS_SILENCE_MS', WS_SILENCE_MS],
+  ['REPEAT_LOG_MS', REPEAT_LOG_MS],
+] as const) {
+  if (!Number.isFinite(value) || value < 0) {
+    failSetting(`${name} must be a number that is zero or greater`);
+  }
 }
 for (const name of [
   'ONE_TOKEN_AT_A_TIME',

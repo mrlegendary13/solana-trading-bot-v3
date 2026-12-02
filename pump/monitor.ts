@@ -2,13 +2,15 @@ import { Connection, PublicKey } from '@solana/web3.js';
 import { getAssociatedTokenAddressSync, NATIVE_MINT, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID } from '@solana/spl-token';
 import fs from 'fs';
 import path from 'path';
-import { logger } from '../helpers/logger';
+import { logger, serializeLogError } from '../helpers/logger';
+import { isTransientRpcError } from '../helpers/rpc-error';
 import { evaluateExit } from './exit';
 import { PumpTrader } from './trader';
 import { decodeBondingCurve, decodePumpSwapPool } from './layout';
 import { bondingCurvePda, canonicalPumpPoolPda } from './pda';
 import { PumpPosition, PumpSwapPosition } from './positions';
 import { quoteBondingCurveSell, quotePumpSwapBuy, quotePumpSwapSell } from './quotes';
+import { cappedSellQuote } from './sell-guard';
 import { BONDING_CURVE_CREATOR_FEE_BPS, BONDING_CURVE_PROTOCOL_FEE_BPS, isSolQuoteMint, PUMPSWAP_CREATOR_FEE_BPS, PUMPSWAP_LP_FEE_BPS, PUMPSWAP_PROTOCOL_FEE_BPS } from './constants';
 
 export interface MonitorConfig {
@@ -20,6 +22,9 @@ export interface MonitorConfig {
   confirmations: number;
   sellRetryIntervalMs: number;
   pnlLogIntervalMs: number;
+  repeatLogMs: number;
+  minRecoveredValueLamports: bigint;
+  maxDustSells: number;
   useWebsocket: boolean;
 }
 
@@ -35,6 +40,10 @@ interface Watched {
   selling: boolean;
   nextSellAtMs: number;
   lastPnlLogMs: number;
+  lastRepeatLogMs: number;
+  lastRealLamports: bigint;
+  holdForGrowth: boolean;
+  quietSkips: number;
 }
 
 const FILE = path.join(process.cwd(), 'data', 'positions.json');
@@ -91,6 +100,10 @@ export class PositionMonitor {
       selling: false,
       nextSellAtMs: 0,
       lastPnlLogMs: 0,
+      lastRepeatLogMs: 0,
+      lastRealLamports: 0n,
+      holdForGrowth: false,
+      quietSkips: 0,
     };
     this.watched.set(input.mint.toBase58(), row);
     this.persist();
@@ -129,7 +142,14 @@ export class PositionMonitor {
       return;
     }
     const marked = await mark(this.connection, mint, tokens, curve, pool);
-    const solIn = marked > 0n ? marked : 1n;
+    if (marked < this.config.minRecoveredValueLamports) {
+      logger.info(
+        { mint: key, valueSol: solToString(marked), tokens: tokens.toString() },
+        'Recovered position is below MIN_RECOVERED_VALUE_SOL. It will not be watched or sold.',
+      );
+      return;
+    }
+    const solIn = marked;
     const row: Watched = {
       mint,
       tokenProgram,
@@ -140,6 +160,10 @@ export class PositionMonitor {
       selling: false,
       nextSellAtMs: 0,
       lastPnlLogMs: 0,
+      lastRepeatLogMs: 0,
+      lastRealLamports: 0n,
+      holdForGrowth: false,
+      quietSkips: 0,
     };
     if (pool && (!curve || curve.complete)) {
       row.swap = swapFromPool(mint, poolPk, pool, tokenProgram);
@@ -227,10 +251,29 @@ export class PositionMonitor {
         return;
       }
       if (row.nextSellAtMs > now) {
-        logger.info(
-          { mint, reason: decision.decision, pnlPercent, retryInMs: row.nextSellAtMs - now },
-          'Exit is due, but the last sell is still in its retry wait.',
-        );
+        this.repeat(row, 'Exit is due, but the last sell is still in its retry wait.', {
+          reason: decision.decision,
+          pnlPercent,
+          retryInMs: row.nextSellAtMs - now,
+        });
+        return;
+      }
+      if (row.holdForGrowth && quote.real <= row.lastRealLamports) {
+        row.quietSkips += 1;
+        if (this.config.maxDustSells > 0 && row.quietSkips >= this.config.maxDustSells) {
+          logger.error(
+            { mint, realSol: solToString(quote.real), quietSkips: row.quietSkips },
+            'Position abandoned. Real SOL did not grow, so another sell would only spend fees.',
+          );
+          this.forget(mint, 'abandoned');
+          return;
+        }
+        const delay = Math.min(300_000, this.config.sellRetryIntervalMs * Math.max(1, row.quietSkips));
+        row.nextSellAtMs = now + delay;
+        this.repeat(row, 'Curve SOL has not grown. The sell waits instead of sending again.', {
+          realSol: solToString(quote.real),
+          retryInMs: delay,
+        });
         return;
       }
       logger.info(
@@ -241,28 +284,42 @@ export class PositionMonitor {
             ? 'Stop loss triggered. Sending the sell.'
             : 'Price check timed out. Sending the sell.',
       );
-      await this.sell(row, decision.decision);
+      await this.sell(row, decision.decision, quote.real);
     } catch (error) {
-      logger.error({ mint, error }, 'Price check failed. The position stays open and polling will continue.');
+      if (isTransientRpcError(error)) {
+        return;
+      }
+      this.repeat(
+        row,
+        'Price check failed. The position stays open and polling will continue.',
+        { err: serializeLogError(error) },
+        'error',
+      );
     }
   }
 
-  private async quote(row: Watched): Promise<{ sol: bigint } | null> {
+  private async quote(row: Watched): Promise<{ sol: bigint; real: bigint } | null> {
     const curvePk = bondingCurvePda(row.mint);
     const curveInfo = await this.connection.getAccountInfo(curvePk);
     const curve = curveInfo ? decodeBondingCurve(curveInfo.data as Buffer) : null;
     if (curve && !curve.complete) {
       const protocol = curveFee(curve.creatorFeeBps);
-      return {
-        sol: quoteBondingCurveSell(row.tokens, curve.virtualTokenReserves, curve.virtualQuoteReserves, BONDING_CURVE_PROTOCOL_FEE_BPS, protocol),
-      };
+      const virtual = quoteBondingCurveSell(
+        row.tokens,
+        curve.virtualTokenReserves,
+        curve.virtualQuoteReserves,
+        BONDING_CURVE_PROTOCOL_FEE_BPS,
+        protocol,
+      );
+      const sol = cappedSellQuote(virtual, curve.realQuoteReserves);
+      return { sol, real: curve.realQuoteReserves };
     }
     const poolPk = row.swap?.pool ?? canonicalPumpPoolPda(row.mint);
     const poolInfo = await this.connection.getAccountInfo(poolPk);
     const pool = poolInfo ? decodePumpSwapPool(poolInfo.data as Buffer) : null;
     if (!pool || (!isSolQuoteMint(pool.baseMint) && !isSolQuoteMint(pool.quoteMint))) {
       if (curve?.complete) {
-        logger.info({ mint: row.mint.toBase58() }, 'Bonding curve graduated and the PumpSwap pool is not available yet');
+        this.repeat(row, 'Bonding curve graduated and the PumpSwap pool is not available yet.', {});
       }
       return null;
     }
@@ -276,17 +333,19 @@ export class PositionMonitor {
       this.connection.getTokenAccountBalance(pool.poolBaseTokenAccount),
       this.connection.getTokenAccountBalance(pool.poolQuoteTokenAccount),
     ]);
-    const baseReserve = BigInt(base.value.amount);
-    const quoteReserve = BigInt(quote.value.amount) + (pool.virtualQuoteReserves > 0n ? pool.virtualQuoteReserves : 0n);
+    const realBase = BigInt(base.value.amount);
+    const realQuote = BigInt(quote.value.amount);
+    const quoteReserve = realQuote + (pool.virtualQuoteReserves > 0n ? pool.virtualQuoteReserves : 0n);
     const fee = PUMPSWAP_LP_FEE_BPS + PUMPSWAP_PROTOCOL_FEE_BPS + (pool.creatorFeeBps > 0n ? pool.creatorFeeBps : PUMPSWAP_CREATOR_FEE_BPS);
     const tokenIsBase = !isSolQuoteMint(pool.baseMint);
-    const sol = tokenIsBase
-      ? quotePumpSwapSell(row.tokens, baseReserve, quoteReserve, fee)
-      : quotePumpSwapBuy(row.tokens, baseReserve, quoteReserve, fee);
-    return { sol };
+    const virtual = tokenIsBase
+      ? quotePumpSwapSell(row.tokens, realBase, quoteReserve, fee)
+      : quotePumpSwapBuy(row.tokens, realBase, quoteReserve, fee);
+    const real = tokenIsBase ? realQuote : realBase;
+    return { sol: cappedSellQuote(virtual, real), real };
   }
 
-  private async sell(row: Watched, reason: string) {
+  private async sell(row: Watched, reason: string, realLamports: bigint) {
     row.selling = true;
     try {
       const balance = await this.tokenBalance(row);
@@ -302,19 +361,39 @@ export class PositionMonitor {
           : false;
       const left = await this.tokenBalance(row);
       row.tokens = left;
+      if (sold === 'abandoned') {
+        this.forget(row.mint.toBase58(), 'abandoned');
+        return;
+      }
       if (left <= 0n) {
         logger.info({ mint: row.mint.toBase58(), reason, entrySol: solToString(row.solIn) }, 'Position sold');
         this.forget(row.mint.toBase58(), reason);
         return;
       }
-      if (sold) {
+      const delay = this.config.sellRetryIntervalMs;
+      row.nextSellAtMs = Date.now() + delay;
+      if (sold === 'dust' || sold === 'partial') {
+        if (sold === 'dust') {
+          row.holdForGrowth = true;
+          row.lastRealLamports = realLamports;
+          row.quietSkips = 0;
+        } else {
+          row.holdForGrowth = false;
+        }
+        this.repeat(
+          row,
+          sold === 'dust'
+            ? 'Sell is waiting for the curve to hold more SOL. It will not be retried immediately.'
+            : 'Partial sell landed. The next sell waits out the retry interval.',
+          {
+            remaining: left.toString(),
+            realSol: solToString(realLamports),
+            retryInMs: delay,
+          },
+        );
         return;
       }
-      row.nextSellAtMs = Date.now() + this.config.sellRetryIntervalMs;
-      logger.error(
-        { mint: row.mint.toBase58(), retryInMs: this.config.sellRetryIntervalMs },
-        'Sell did not clear the balance. It will be retried.',
-      );
+      this.repeat(row, 'Sell did not clear the balance. It will be retried.', { retryInMs: delay }, 'error');
     } finally {
       row.selling = false;
     }
@@ -330,6 +409,16 @@ export class PositionMonitor {
     }
   }
 
+  private repeat(row: Watched, message: string, extra: Record<string, unknown>, level: 'info' | 'error' = 'info') {
+    const every = Math.max(1_000, this.config.repeatLogMs || 60_000);
+    const now = Date.now();
+    if (now - row.lastRepeatLogMs < every) {
+      return;
+    }
+    row.lastRepeatLogMs = now;
+    logger[level]({ mint: row.mint.toBase58(), ...extra }, message);
+  }
+
   private forget(mint: string, reason: string) {
     const sub = this.subs.get(mint);
     if (sub !== undefined) {
@@ -338,7 +427,9 @@ export class PositionMonitor {
     }
     this.watched.delete(mint);
     this.persist();
-    logger.info({ mint, reason }, 'Position closed');
+    if (reason !== 'abandoned') {
+      logger.info({ mint, reason }, 'Position closed');
+    }
   }
 
   private persist() {
@@ -410,7 +501,10 @@ async function mark(
   pool: ReturnType<typeof decodePumpSwapPool>,
 ): Promise<bigint> {
   if (curve && !curve.complete) {
-    return quoteBondingCurveSell(tokens, curve.virtualTokenReserves, curve.virtualQuoteReserves);
+    return cappedSellQuote(
+      quoteBondingCurveSell(tokens, curve.virtualTokenReserves, curve.virtualQuoteReserves),
+      curve.realQuoteReserves,
+    );
   }
   if (!pool) {
     return 0n;
@@ -422,7 +516,10 @@ async function mark(
   const fee = PUMPSWAP_LP_FEE_BPS + PUMPSWAP_PROTOCOL_FEE_BPS + PUMPSWAP_CREATOR_FEE_BPS;
   const baseReserve = BigInt(base.value.amount);
   const quoteReserve = BigInt(quote.value.amount);
-  return isSolQuoteMint(pool.baseMint)
-    ? quotePumpSwapBuy(tokens, baseReserve, quoteReserve, fee)
-    : quotePumpSwapSell(tokens, baseReserve, quoteReserve, fee);
+  const virtualQuote = quoteReserve + (pool.virtualQuoteReserves > 0n ? pool.virtualQuoteReserves : 0n);
+  const solIsBase = isSolQuoteMint(pool.baseMint);
+  const virtual = solIsBase
+    ? quotePumpSwapBuy(tokens, baseReserve, virtualQuote, fee)
+    : quotePumpSwapSell(tokens, baseReserve, virtualQuote, fee);
+  return cappedSellQuote(virtual, solIsBase ? baseReserve : quoteReserve);
 }

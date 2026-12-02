@@ -80,6 +80,10 @@ export interface BotConfig {
   staticGlobal: PumpGlobalAccount | null;
   blacklist: CreatorBlacklist;
   buyers: BuyerTracker;
+  minSolReserveLamports: bigint;
+  minSellOutFeeMultiple: number;
+  maxDustSells: number;
+  maxSellFeesLamports: bigint;
 }
 
 export class Bot {
@@ -147,6 +151,10 @@ export class Bot {
         checkMutable: config.checkMutable,
         quality: config.quality,
         staticGlobal: config.staticGlobal,
+        minSellOutFeeMultiple: config.minSellOutFeeMultiple,
+        maxDustSells: config.maxDustSells,
+        maxSellFeesLamports: config.maxSellFeesLamports,
+        minSolReserveLamports: config.minSolReserveLamports,
       },
       this.positions,
       config.buyers,
@@ -163,6 +171,9 @@ export class Bot {
     confirmations: number;
     sellRetryIntervalMs: number;
     pnlLogIntervalMs: number;
+    repeatLogMs: number;
+    minRecoveredValueLamports: bigint;
+    maxDustSells: number;
     useWebsocket: boolean;
   }) {
     this.positionMonitor = new PositionMonitor(this.connection, this.pumpTrader, this.config.wallet.publicKey, config);
@@ -184,15 +195,29 @@ export class Bot {
     }
 
     const balance = BigInt(await this.connection.getBalance(this.config.wallet.publicKey, this.connection.commitment));
-    const needed = quoteAtoms + 6_000_000n;
+    const needed = quoteAtoms + 6_000_000n + this.config.minSolReserveLamports;
     if (balance < needed) {
       logger.error(
-        `Wallet SOL balance is below the buy size plus about 0.006 SOL for account rent and fees. Need ${needed} lamports, have ${balance}. SOL is wrapped inside the swap when a venue needs WSOL.`,
+        `Wallet SOL balance is below the buy size, rent, and MIN_SOL_RESERVE. Need ${needed} lamports, have ${balance}. Buys never spend the reserve, so sells keep fee and rent money. SOL is wrapped inside the swap when a venue needs WSOL.`,
       );
       return false;
     }
 
     return true;
+  }
+
+  private async reserveCoversBuy(mint: string): Promise<boolean> {
+    const quoteAtoms = BigInt(this.config.quoteAmount.raw.toString());
+    const needed = quoteAtoms + 6_000_000n + this.config.minSolReserveLamports;
+    const balance = BigInt(await this.connection.getBalance(this.config.wallet.publicKey, this.connection.commitment));
+    if (balance >= needed) {
+      return true;
+    }
+    logger.error(
+      { mint, balance: balance.toString(), needed: needed.toString() },
+      'Not enough SOL for the buy, rent, and the MIN_SOL_RESERVE kept for later sells. Buy was not sent.',
+    );
+    return false;
   }
 
   public async buy(accountId: PublicKey, poolState: LiquidityStateV4) {
@@ -224,6 +249,9 @@ export class Bot {
     }
 
     const mint = poolState.baseMint.toString();
+    if (!(await this.reserveCoversBuy(mint))) {
+      return;
+    }
     if (!this.beginPosition(mint)) {
       return;
     }

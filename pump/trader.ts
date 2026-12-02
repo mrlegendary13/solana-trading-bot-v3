@@ -54,6 +54,7 @@ import {
   sellSlippageForAttempt,
 } from './quotes';
 import { QualityConfig, checkTokenQuality } from './quality';
+import { cappedSellQuote, sellCoversCost, shouldAbandonPosition, transactionCostLamports } from './sell-guard';
 import { BuyerTracker, CreatorBlacklist } from './tracking';
 
 export interface PumpTradeConfig {
@@ -82,6 +83,10 @@ export interface PumpTradeConfig {
   checkMutable: boolean;
   quality: QualityConfig;
   staticGlobal: PumpGlobalAccount | null;
+  minSellOutFeeMultiple: number;
+  maxDustSells: number;
+  maxSellFeesLamports: bigint;
+  minSolReserveLamports: bigint;
 }
 
 interface BuiltTransaction {
@@ -98,6 +103,7 @@ export class PumpTrader {
   private globalFetched = false;
   private pumpGlobalWarned = false;
   private cachedBuybackAta: PublicKey | null = null;
+  private readonly sellStats = new Map<string, { dust: number; fees: bigint }>();
 
   constructor(
     private readonly connection: Connection,
@@ -248,11 +254,11 @@ export class PumpTrader {
     const { event, tokenProgram, initialReal, protocolFeeBps, creatorFeeBps, expected, recipient } = screened;
     const mint = event.mint.toBase58();
     const balance = BigInt(await this.connection.getBalance(this.config.wallet.publicKey));
-    const needed = this.config.quoteLamports + 6_000_000n;
+    const needed = this.config.quoteLamports + 6_000_000n + this.config.minSolReserveLamports;
     if (balance < needed) {
       logger.error(
         { mint, balance: balance.toString(), needed: needed.toString() },
-        'Not enough SOL for the pump buy plus token-account and volume-account rent. Buy was not sent.',
+        'Not enough SOL for the pump buy, rent, and the MIN_SOL_RESERVE kept for later sells. Buy was not sent.',
       );
       return null;
     }
@@ -442,11 +448,11 @@ export class PumpTrader {
     const { position, feeBps, expected, buybackAta } = screened;
     const mint = position.mint.toBase58();
     const balance = BigInt(await this.connection.getBalance(this.config.wallet.publicKey));
-    const needed = this.config.quoteLamports + 6_000_000n;
+    const needed = this.config.quoteLamports + 6_000_000n + this.config.minSolReserveLamports;
     if (balance < needed) {
       logger.error(
         { mint, balance: balance.toString(), needed: needed.toString() },
-        'Not enough SOL for the PumpSwap buy plus account rent. Buy was not sent.',
+        'Not enough SOL for the PumpSwap buy, rent, and the MIN_SOL_RESERVE kept for later sells. Buy was not sent.',
       );
       return null;
     }
@@ -513,7 +519,7 @@ export class PumpTrader {
     return { tokensOut: filled?.tokens ?? expected, solIn: filled?.solIn, position };
   }
 
-  async sellPump(position: PumpPosition, amount: bigint, options?: { skipWatch?: boolean }): Promise<boolean> {
+  async sellPump(position: PumpPosition, amount: bigint, options?: { skipWatch?: boolean }): Promise<boolean | 'dust' | 'partial' | 'abandoned'> {
     if (amount <= 0n) {
       return false;
     }
@@ -548,7 +554,10 @@ export class PumpTrader {
         }
         const balance = await this.tokenBalance(position.mint, this.config.wallet.publicKey, position.baseTokenProgram);
         const selling = balance > 0n ? balance : amount;
-        return quoteBondingCurveSell(selling, live.virtualTokenReserves, live.virtualQuoteReserves, protocolFeeBps, creatorFeeBps);
+        return cappedSellQuote(
+          quoteBondingCurveSell(selling, live.virtualTokenReserves, live.virtualQuoteReserves, protocolFeeBps, creatorFeeBps),
+          live.realQuoteReserves,
+        );
       });
     }
     const cleared = await this.drainBalance(position.mint, position.baseTokenProgram, async (balance, slippage) => {
@@ -559,26 +568,12 @@ export class PumpTrader {
       if (live.complete) {
         return 'migrated';
       }
-      const payable = maxPayableSellAmount(live.virtualTokenReserves, live.virtualQuoteReserves, live.realQuoteReserves);
-      const selling = payable < balance ? payable : balance;
-      if (selling <= 0n) {
-        logger.error(
-          { mint: position.mint.toBase58(), balance: balance.toString(), realSol: live.realQuoteReserves.toString() },
-          'The curve does not hold enough SOL to pay for any of this balance. Sell was not sent.',
-        );
-        return null;
-      }
-      if (selling < balance) {
-        logger.info(
-          {
-            mint: position.mint.toBase58(),
-            balance: balance.toString(),
-            selling: selling.toString(),
-            realSol: live.realQuoteReserves.toString(),
-          },
-          'Selling the most the curve can pay in one SellV3. The rest stays until the curve holds more SOL.',
-        );
-      }
+      const sellableTokens = maxPayableSellAmount(
+        live.virtualTokenReserves,
+        live.virtualQuoteReserves,
+        live.realQuoteReserves,
+      );
+      const selling = sellableTokens < balance ? sellableTokens : balance;
       const quoted = quoteBondingCurveSell(
         selling,
         live.virtualTokenReserves,
@@ -586,6 +581,22 @@ export class PumpTrader {
         protocolFeeBps,
         creatorFeeBps,
       );
+      const solOut = quoted < live.realQuoteReserves ? quoted : live.realQuoteReserves;
+      if (selling <= 0n || !sellCoversCost(solOut, this.sellTxCost(), this.config.minSellOutFeeMultiple)) {
+        return this.noteDust(position.mint.toBase58(), solOut);
+      }
+      if (selling < balance) {
+        logger.info(
+          {
+            mint: position.mint.toBase58(),
+            balance: balance.toString(),
+            selling: selling.toString(),
+            outLamports: solOut.toString(),
+            realSol: live.realQuoteReserves.toString(),
+          },
+          'Selling the most the curve can pay in one SellV3. Another sell waits until the curve holds more SOL.',
+        );
+      }
       return {
         instructions: [
           pumpSellIx({
@@ -593,7 +604,7 @@ export class PumpTrader {
             mint: position.mint,
             baseTokenProgram: position.baseTokenProgram,
             amount: selling,
-            minQuoteOut: applySlippage(quoted, slippage),
+            minQuoteOut: applySlippage(solOut, slippage),
             buybackFeeRecipient: recipient,
           }),
         ],
@@ -609,13 +620,13 @@ export class PumpTrader {
       const left = await this.tokenBalance(position.mint, this.config.wallet.publicKey, position.baseTokenProgram);
       return this.sellPumpSwap(migrated, left > 0n ? left : amount, { skipWatch: true });
     }
-    if (cleared) {
+    if (cleared === true) {
       this.positions.delete(position.mint.toBase58());
     }
-    return cleared === true;
+    return cleared === true ? true : cleared === false ? false : cleared;
   }
 
-  async sellPumpSwap(position: PumpSwapPosition, amount: bigint, options?: { skipWatch?: boolean }): Promise<boolean> {
+  async sellPumpSwap(position: PumpSwapPosition, amount: bigint, options?: { skipWatch?: boolean }): Promise<boolean | 'dust' | 'partial' | 'abandoned'> {
     if (amount <= 0n) {
       return false;
     }
@@ -639,7 +650,7 @@ export class PumpTrader {
         if (!reserves) {
           throw new Error('pool reserves missing');
         }
-        return quotePumpSwapSell(amount, reserves.base, reserves.quote, feeBps);
+        return cappedSellQuote(quotePumpSwapSell(amount, reserves.base, reserves.quote, feeBps), reserves.realQuote);
       });
     }
 
@@ -653,7 +664,13 @@ export class PumpTrader {
       if (!reserves) {
         return null;
       }
-      const quoted = quotePumpSwapSell(balance, reserves.base, reserves.quote, feeBps);
+      const quoted = cappedSellQuote(
+        quotePumpSwapSell(balance, reserves.base, reserves.quote, feeBps),
+        reserves.realQuote,
+      );
+      if (!sellCoversCost(quoted, this.sellTxCost(), this.config.minSellOutFeeMultiple)) {
+        return this.noteDust(position.mint.toBase58(), quoted);
+      }
       const sells = [
         createBaseAtaIx(this.config.wallet.publicKey, NATIVE_MINT, this.config.wallet.publicKey, TOKEN_PROGRAM_ID),
         pumpSwapSellIx({
@@ -676,7 +693,7 @@ export class PumpTrader {
     if (cleared === true) {
       this.positions.delete(position.mint.toBase58());
     }
-    return cleared === true;
+    return cleared === true ? true : cleared === false || cleared === 'migrated' ? false : cleared;
   }
 
   /** SOL is the pool base and the token is the quote. Spend the token to receive SOL. */
@@ -686,7 +703,7 @@ export class PumpTrader {
     buybackAta: PublicKey,
     feeBps: bigint,
     options?: { skipWatch?: boolean },
-  ): Promise<boolean> {
+  ): Promise<boolean | 'dust' | 'partial' | 'abandoned'> {
     if (!options?.skipWatch) {
     await this.holdForExit(position.poolBaseTokenAccount, async () => {
       const reserves = await this.poolReserves(
@@ -697,7 +714,7 @@ export class PumpTrader {
       if (!reserves) {
         throw new Error('pool reserves missing');
       }
-      return quotePumpSwapBuy(amount, reserves.base, reserves.quote, feeBps);
+      return cappedSellQuote(quotePumpSwapBuy(amount, reserves.base, reserves.quote, feeBps), reserves.realBase);
     });
     }
 
@@ -710,7 +727,13 @@ export class PumpTrader {
       if (!reserves) {
         return null;
       }
-      const quoted = quotePumpSwapBuy(balance, reserves.base, reserves.quote, feeBps);
+      const quoted = cappedSellQuote(
+        quotePumpSwapBuy(balance, reserves.base, reserves.quote, feeBps),
+        reserves.realBase,
+      );
+      if (!sellCoversCost(quoted, this.sellTxCost(), this.config.minSellOutFeeMultiple)) {
+        return this.noteDust(position.mint.toBase58(), quoted);
+      }
       const sells = [
         createBaseAtaIx(this.config.wallet.publicKey, NATIVE_MINT, this.config.wallet.publicKey, TOKEN_PROGRAM_ID),
         pumpSwapBuyIx({
@@ -733,7 +756,7 @@ export class PumpTrader {
     if (cleared === true) {
       this.positions.delete(position.mint.toBase58());
     }
-    return cleared === true;
+    return cleared === true ? true : cleared === false || cleared === 'migrated' ? false : cleared;
   }
 
   private async positionFromCanonicalPool(position: PumpPosition): Promise<PumpSwapPosition | null> {
@@ -761,14 +784,64 @@ export class PumpTrader {
     };
   }
 
+  private sellTxCost(): bigint {
+    return transactionCostLamports(Math.max(this.config.unitLimit, 250_000), this.config.unitPrice);
+  }
+
+  private noteDust(mint: string, outLamports: bigint): 'dust' | 'abandoned' {
+    const stats = this.sellStats.get(mint) ?? { dust: 0, fees: 0n };
+    stats.dust += 1;
+    this.sellStats.set(mint, stats);
+    if (this.abandonIfCapped(mint, stats)) {
+      return 'abandoned';
+    }
+    logger.info(
+      { mint, outLamports: outLamports.toString(), dustSells: stats.dust },
+      'Sell skipped. Expected SOL is below the fee multiple of the transaction cost.',
+    );
+    return 'dust';
+  }
+
+  private notePartial(mint: string): 'partial' | 'abandoned' {
+    const stats = this.sellStats.get(mint) ?? { dust: 0, fees: 0n };
+    stats.dust += 1;
+    stats.fees += this.sellTxCost();
+    this.sellStats.set(mint, stats);
+    if (this.abandonIfCapped(mint, stats)) {
+      return 'abandoned';
+    }
+    return 'partial';
+  }
+
+  private abandonIfCapped(mint: string, stats: { dust: number; fees: bigint }): boolean {
+    const capped = shouldAbandonPosition({
+      dustSells: stats.dust,
+      maxDustSells: this.config.maxDustSells,
+      feesSpentLamports: stats.fees,
+      feeCapLamports: this.config.maxSellFeesLamports,
+    });
+    if (!capped) {
+      return false;
+    }
+    logger.error(
+      { mint, dustSells: stats.dust, feesLamports: stats.fees.toString() },
+      'Position abandoned. More sells would only spend fees. It will not be retried.',
+    );
+    this.positions.delete(mint);
+    this.sellStats.delete(mint);
+    return true;
+  }
+
   private async drainBalance(
     mint: PublicKey,
     tokenProgram: PublicKey,
     plan: (
       balance: bigint,
       slippage: number,
-    ) => Promise<{ instructions: TransactionInstruction[]; covered: bigint; close: boolean } | 'migrated' | null>,
-  ): Promise<boolean | 'migrated'> {
+    ) => Promise<
+      { instructions: TransactionInstruction[]; covered: bigint; close: boolean } | 'migrated' | 'dust' | 'abandoned' | null
+    >,
+  ): Promise<boolean | 'migrated' | 'dust' | 'partial' | 'abandoned'> {
     const mintText = mint.toBase58();
     let slippage = this.config.sellSlippage;
     let failures = 0;
@@ -779,8 +852,8 @@ export class PumpTrader {
         return true;
       }
       const planned = await plan(balance, slippage);
-      if (planned === 'migrated') {
-        return 'migrated';
+      if (planned === 'migrated' || planned === 'dust' || planned === 'abandoned') {
+        return planned;
       }
       if (!planned) {
         logger.error({ mint: mintText }, 'Sell quote is unavailable. The balance was left in the wallet.');
@@ -806,16 +879,16 @@ export class PumpTrader {
         }
         const left = await this.tokenBalance(mint, this.config.wallet.publicKey, tokenProgram);
         if (left <= 0n) {
+          this.sellStats.delete(mintText);
           logger.info({ mint: mintText, signature: result.signature }, 'Confirmed sell tx');
           return true;
         }
+        const next = this.notePartial(mintText);
         logger.info(
           { mint: mintText, signature: result.signature, remaining: left.toString() },
-          'Sell landed. Reading the balance again for the next chunk.',
+          'Sell landed. Waiting for the curve to hold more SOL before another try.',
         );
-        slippage = this.config.sellSlippage;
-        failures = 0;
-        continue;
+        return next;
       }
       logger.error(
         { mint: mintText, signature: result.signature, error: result.error, attempt: failures + 1, max },
@@ -987,14 +1060,20 @@ export class PumpTrader {
     return info ? decodeBondingCurve(info.data as Buffer) : null;
   }
 
-  private async poolReserves(base: PublicKey, quote: PublicKey, virtualQuote: bigint): Promise<{ base: bigint; quote: bigint } | null> {
+  private async poolReserves(
+    base: PublicKey,
+    quote: PublicKey,
+    virtualQuote: bigint,
+  ): Promise<{ base: bigint; quote: bigint; realBase: bigint; realQuote: bigint } | null> {
     try {
       const [baseBalance, quoteBalance] = await Promise.all([
         this.connection.getTokenAccountBalance(base, this.connection.commitment),
         this.connection.getTokenAccountBalance(quote, this.connection.commitment),
       ]);
-      const quoteReserve = BigInt(quoteBalance.value.amount) + (virtualQuote > 0n ? virtualQuote : 0n);
-      return { base: BigInt(baseBalance.value.amount), quote: quoteReserve };
+      const realBase = BigInt(baseBalance.value.amount);
+      const realQuote = BigInt(quoteBalance.value.amount);
+      const quoteReserve = realQuote + (virtualQuote > 0n ? virtualQuote : 0n);
+      return { base: realBase, quote: quoteReserve, realBase, realQuote };
     } catch (error) {
       logger.debug({ error }, 'Failed to read PumpSwap reserves');
       return null;

@@ -1,3 +1,4 @@
+import path from 'path';
 import { MarketCache, PoolCache } from './cache';
 import { Listeners } from './listeners';
 import { AccountInfo, Connection, KeyedAccountInfo, Keypair } from '@solana/web3.js';
@@ -95,6 +96,14 @@ import {
   RUGCHECK_MAX_SCORE,
   RUGCHECK_TIMEOUT_MS,
   RUGCHECK_FAIL_OPEN,
+  MIN_SELL_OUT_FEE_MULTIPLE,
+  MAX_DUST_SELLS,
+  MAX_POSITION_SELL_FEES_SOL,
+  MIN_RECOVERED_VALUE_SOL,
+  MIN_SOL_RESERVE,
+  RPC_OUTAGE_WARN_MS,
+  WS_SILENCE_MS,
+  REPEAT_LOG_MS,
 } from './helpers';
 import { version } from './package.json';
 import { WarpTransactionExecutor } from './transactions/warp-transaction-executor';
@@ -102,8 +111,14 @@ import { JitoTransactionExecutor } from './transactions/jito-rpc-transaction-exe
 import { DryRunTransactionExecutor } from './transactions/dry-run-transaction-executor';
 import { BuyerTracker, CreatorBlacklist } from './pump/tracking';
 import { limitConnection } from './helpers/rpc-limit';
-import { rpcFetch } from './helpers/rpc-fetch';
+import { rpcFetch, setRpcOutageWarnMs } from './helpers/rpc-fetch';
+import { attachWebsocketLogs } from './helpers/rpc-socket';
+import { acquireProcessLock, ProcessLockError } from './helpers/process-lock';
 import { loadStaticPumpAccounts } from './pump/static-accounts';
+
+function solLamports(sol: number): bigint {
+  return BigInt(Math.round(sol * 1_000_000_000));
+}
 
 const staticCache = new Map<string, AccountInfo<Buffer>>();
 const rpcOptions = {
@@ -118,15 +133,16 @@ const rpcOptions = {
 };
 
 function openConnection(endpoint: string, websocket: boolean): Connection {
-  return limitConnection(
-    new Connection(endpoint, {
-      wsEndpoint: websocket ? RPC_WEBSOCKET_ENDPOINT : undefined,
-      commitment: COMMITMENT_LEVEL,
-      fetch: rpcFetch,
-      disableRetryOnRateLimit: true,
-    }),
-    rpcOptions,
-  );
+  const raw = new Connection(endpoint, {
+    wsEndpoint: websocket ? RPC_WEBSOCKET_ENDPOINT : undefined,
+    commitment: COMMITMENT_LEVEL,
+    fetch: rpcFetch,
+    disableRetryOnRateLimit: true,
+  });
+  if (websocket) {
+    attachWebsocketLogs(raw);
+  }
+  return limitConnection(raw, rpcOptions);
 }
 
 const connection = openConnection(RPC_ENDPOINT, true);
@@ -253,6 +269,13 @@ function printDetails(wallet: Keypair, quoteToken: Token, bot: Bot) {
 
 const runListener = async () => {
   logger.level = LOG_LEVEL;
+  setRpcOutageWarnMs(RPC_OUTAGE_WARN_MS);
+  try {
+    acquireProcessLock(path.join(process.cwd(), 'data', 'bot.lock'));
+  } catch (error) {
+    logger.error(error instanceof ProcessLockError ? error.message : 'Could not acquire the process lock');
+    process.exit(1);
+  }
   logger.info('Bot is starting...');
 
   if (!ENABLE_RAYDIUM && !ENABLE_PUMPFUN && !ENABLE_PUMPSWAP) {
@@ -363,6 +386,10 @@ const runListener = async () => {
       rugcheckTimeoutMs: RUGCHECK_TIMEOUT_MS,
       rugcheckFailOpen: RUGCHECK_FAIL_OPEN,
     },
+    minSolReserveLamports: solLamports(MIN_SOL_RESERVE),
+    minSellOutFeeMultiple: MIN_SELL_OUT_FEE_MULTIPLE,
+    maxDustSells: MAX_DUST_SELLS,
+    maxSellFeesLamports: solLamports(MAX_POSITION_SELL_FEES_SOL),
     staticGlobal:
       ENABLE_PUMPFUN || ENABLE_PUMPSWAP ? (await loadStaticPumpAccounts(connection, staticCache)).global : null,
   };
@@ -385,6 +412,9 @@ const runListener = async () => {
       confirmations: SL_CONFIRMATIONS,
       sellRetryIntervalMs: SELL_RETRY_INTERVAL_MS,
       pnlLogIntervalMs: PNL_LOG_INTERVAL_MS,
+      repeatLogMs: REPEAT_LOG_MS,
+      minRecoveredValueLamports: solLamports(MIN_RECOVERED_VALUE_SOL),
+      maxDustSells: MAX_DUST_SELLS,
       useWebsocket: PRICE_CHECK_WEBSOCKET,
     });
   }
@@ -404,6 +434,7 @@ const runListener = async () => {
     enablePumpfun: ENABLE_PUMPFUN,
     enablePumpswap: ENABLE_PUMPSWAP,
   });
+  listeners.armWatchdog(WS_SILENCE_MS);
 
   listeners.on('market', (updatedAccountInfo: KeyedAccountInfo) => {
     const marketState = MARKET_STATE_LAYOUT_V3.decode(updatedAccountInfo.accountInfo.data);
