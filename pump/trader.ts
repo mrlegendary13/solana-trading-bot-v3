@@ -54,6 +54,8 @@ import {
   sellSlippageForAttempt,
 } from './quotes';
 import { QualityConfig, checkTokenQuality } from './quality';
+import { DryRunBalances } from './dry-run-balance';
+import { SessionRejects } from './reject-cache';
 import { cappedSellQuote, sellCoversCost, shouldAbandonPosition, transactionCostLamports } from './sell-guard';
 import { BuyerTracker, CreatorBlacklist } from './tracking';
 
@@ -104,6 +106,8 @@ export class PumpTrader {
   private pumpGlobalWarned = false;
   private cachedBuybackAta: PublicKey | null = null;
   private readonly sellStats = new Map<string, { dust: number; fees: bigint }>();
+  private readonly rejects = new SessionRejects();
+  private readonly dryRunBalances = new DryRunBalances();
 
   constructor(
     private readonly connection: Connection,
@@ -125,6 +129,9 @@ export class PumpTrader {
     creator: PublicKey;
   } | null> {
     const mint = event.mint.toBase58();
+    if (this.skipRejected(mint)) {
+      return null;
+    }
     if (!isSolQuoteMint(event.quoteMint)) {
       logger.debug(
         { mint, quoteMint: event.quoteMint.toBase58() },
@@ -169,6 +176,7 @@ export class PumpTrader {
     const creatorTokens = tokenAccountAmount(creatorInfo?.data);
     const devBuyLamports = curve.virtualTokenReserves > 0n ? (creatorTokens * curve.virtualQuoteReserves) / curve.virtualTokenReserves : 0n;
     const creatorHoldPercent = curve.tokenTotalSupply > 0n ? Number((creatorTokens * 10_000n) / curve.tokenTotalSupply) / 100 : 0;
+    this.buyers.noteDevBuy(mint, creatorHoldPercent);
 
     const decision = evaluatePumpFilters(this.config.filters, {
       creator: event.creator,
@@ -184,6 +192,7 @@ export class PumpTrader {
       blacklisted: this.blacklist.has(event.creator.toBase58()),
     });
     if (!decision.ok) {
+      this.rememberReject(mint, decision.message ?? 'filtered');
       logger.info({ mint }, decision.message);
       return null;
     }
@@ -198,6 +207,7 @@ export class PumpTrader {
       mintData: mintInfo ? Buffer.from(mintInfo.data) : undefined,
     });
     if (qualityReason) {
+      this.rememberReject(mint, qualityReason);
       logger.info({ mint }, `Skipping ${mint}: ${qualityReason}`);
       return null;
     }
@@ -305,8 +315,12 @@ export class PumpTrader {
     }
 
     const filled = await this.fillFromSignature(attempt.signature, event.mint);
-    logger.info({ mint, creator: event.creator.toBase58(), tokensOut: (filled?.tokens ?? expected).toString() }, 'Pump buy transaction confirmed');
-    return { tokensOut: filled?.tokens ?? expected, solIn: filled?.solIn, position };
+    const tokensOut = filled?.tokens ?? expected;
+    if (this.config.dryRun) {
+      this.dryRunBalances.credit(mint, tokensOut);
+    }
+    logger.info({ mint, creator: event.creator.toBase58(), tokensOut: tokensOut.toString() }, 'Pump buy transaction confirmed');
+    return { tokensOut, solIn: filled?.solIn, position };
   }
 
   async screenPool(event: CreatePoolEvent): Promise<{
@@ -324,6 +338,9 @@ export class PumpTrader {
       return null;
     }
     const mint = oriented.tokenMint.toBase58();
+    if (this.skipRejected(mint)) {
+      return null;
+    }
     if (!oriented.tokenIsBase) {
       logger.debug(
         { mint, baseMint: event.baseMint.toBase58(), quoteMint: event.quoteMint.toBase58() },
@@ -339,10 +356,10 @@ export class PumpTrader {
       return null;
     }
     if (this.config.filters.skipMayhem && event.isMayhemMode) {
-      logger.debug(
-        { mint },
-        'Skipping PumpSwap pool: mayhem mode is enabled and PUMP_SKIP_MAYHEM=true. Set PUMP_SKIP_MAYHEM=false to buy these.',
-      );
+      const message =
+        'Skipping PumpSwap pool: mayhem mode is enabled and PUMP_SKIP_MAYHEM=true. Set PUMP_SKIP_MAYHEM=false to buy these.';
+      this.rememberReject(mint, message);
+      logger.info({ mint }, message);
       return null;
     }
     if (this.blacklist.has(event.coinCreator.toBase58()) || this.blacklist.has(event.creator.toBase58())) {
@@ -390,16 +407,18 @@ export class PumpTrader {
       quote: tokenAccountAmount(quoteInfo?.data) + virtualQuote,
     };
     const realSolLamports = poolOrient.tokenIsBase ? reserves.quote - virtualQuote : reserves.base;
+    const devBuyPct = await this.peakCreatorHoldPercent(tokenMint, tokenProgram);
     const qualityReason = await checkTokenQuality(this.connection, tokenMint, this.config.quality, this.buyers, {
       creator: event.coinCreator.toBase58(),
-      devBuyPct: 0,
+      devBuyPct,
       realSol: Number(realSolLamports > 0n ? realSolLamports : 0n) / 1_000_000_000,
       supply: 0n,
       excludeAccounts: [pool.poolBaseTokenAccount.toBase58(), pool.poolQuoteTokenAccount.toBase58()],
-      activityAccount: event.pool,
+      activityAccount: bondingCurvePda(tokenMint),
       mintData: prefetchedMint ? Buffer.from(prefetchedMint.data) : undefined,
     });
     if (qualityReason) {
+      this.rememberReject(tokenMint.toBase58(), qualityReason);
       logger.info({ mint: tokenMint.toBase58() }, `Skipping ${tokenMint.toBase58()}: ${qualityReason}`);
       return null;
     }
@@ -516,7 +535,12 @@ export class PumpTrader {
       return { tokensOut: landed, position };
     }
     const filled = await this.fillFromSignature(attempt.signature, position.mint);
-    return { tokensOut: filled?.tokens ?? expected, solIn: filled?.solIn, position };
+    const tokensOut = filled?.tokens ?? expected;
+    if (this.config.dryRun) {
+      this.dryRunBalances.credit(mint, tokensOut);
+    }
+    logger.info({ mint, tokensOut: tokensOut.toString() }, 'PumpSwap buy transaction confirmed');
+    return { tokensOut, solIn: filled?.solIn, position };
   }
 
   async sellPump(position: PumpPosition, amount: bigint, options?: { skipWatch?: boolean }): Promise<boolean | 'dust' | 'partial' | 'abandoned'> {
@@ -874,7 +898,16 @@ export class PumpTrader {
       const result = await this.txExecutor.executeAndConfirm(built.transaction, this.config.wallet, built.blockhash);
       if (result.confirmed) {
         if (this.config.dryRun) {
-          logger.info({ mint: mintText, signature: result.signature }, 'DRY_RUN sell simulated. Nothing was broadcast.');
+          const simulated = this.dryRunBalances.settle(mintText);
+          logger.info(
+            {
+              mint: mintText,
+              signature: result.signature,
+              tokens: (simulated > 0n ? simulated : planned.covered).toString(),
+              simulation: result.error ?? 'ok',
+            },
+            'DRY_RUN sell simulated. Nothing was broadcast.',
+          );
           return true;
         }
         const left = await this.tokenBalance(mint, this.config.wallet.publicKey, tokenProgram);
@@ -1096,7 +1129,51 @@ export class PumpTrader {
     }
   }
 
+  rejection(mint: string): string | undefined {
+    return this.rejects.reason(mint);
+  }
+
+  trackedDryRunTokens(mint: string): bigint | undefined {
+    const amount = this.dryRunBalances.balance(mint);
+    return amount !== undefined && amount > 0n ? amount : undefined;
+  }
+
+  private skipRejected(mint: string): boolean {
+    const prior = this.rejects.reason(mint);
+    if (!prior) {
+      return false;
+    }
+    logger.info({ mint }, `Skipping ${mint}: rejected earlier this session (${prior})`);
+    return true;
+  }
+
+  private rememberReject(mint: string, message: string) {
+    this.rejects.remember(mint, message);
+  }
+
+  private async peakCreatorHoldPercent(mint: PublicKey, tokenProgram: PublicKey): Promise<number> {
+    const remembered = this.buyers.peakDevBuy(mint.toBase58());
+    const curveInfo = await this.connection.getAccountInfo(bondingCurvePda(mint), this.connection.commitment);
+    const curve = curveInfo ? decodeBondingCurve(Buffer.from(curveInfo.data)) : null;
+    if (!curve || curve.tokenTotalSupply <= 0n) {
+      return remembered;
+    }
+    const creatorAta = getAssociatedTokenAddressSync(mint, curve.creator, true, tokenProgram);
+    const creatorInfo = await this.connection.getAccountInfo(creatorAta, this.connection.commitment);
+    const tokens = tokenAccountAmount(creatorInfo?.data);
+    const current = Number((tokens * 10_000n) / curve.tokenTotalSupply) / 100;
+    const peak = Math.max(remembered, current);
+    this.buyers.noteDevBuy(mint.toBase58(), peak);
+    return peak;
+  }
+
   private async tokenBalance(mint: PublicKey, owner: PublicKey, tokenProgram: PublicKey): Promise<bigint> {
+    if (this.config.dryRun) {
+      const virtual = this.dryRunBalances.balance(mint.toBase58());
+      if (virtual !== undefined && virtual > 0n) {
+        return virtual;
+      }
+    }
     try {
       const ata = getAssociatedTokenAddressSync(mint, owner, true, tokenProgram);
       const balance = await this.connection.getTokenAccountBalance(ata, this.connection.commitment);

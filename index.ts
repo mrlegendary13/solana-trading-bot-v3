@@ -209,6 +209,12 @@ function printDetails(wallet: Keypair, quoteToken: Token, bot: Bot) {
   logger.info(`Price check duration: ${botConfig.priceCheckDuration} ms`);
   logger.info(`Take profit: ${botConfig.takeProfit}%`);
   logger.info(`Stop loss: ${botConfig.stopLoss}%`);
+  logger.info(`Stop loss grace: ${SL_GRACE_MS} ms`);
+  logger.info(`Min sell out fee multiple: ${MIN_SELL_OUT_FEE_MULTIPLE}`);
+  logger.info(`Max dust sells: ${MAX_DUST_SELLS}`);
+  logger.info(`Min SOL reserve: ${MIN_SOL_RESERVE} SOL`);
+  logger.info(`Min recovered value: ${MIN_RECOVERED_VALUE_SOL} SOL`);
+  logger.info(`Process lock: ${path.join(process.cwd(), 'data', 'bot.lock')}`);
 
   logger.info('- Snipe list -');
   logger.info(`Snipe list: ${botConfig.useSnipeList}`);
@@ -271,7 +277,9 @@ const runListener = async () => {
   logger.level = LOG_LEVEL;
   setRpcOutageWarnMs(RPC_OUTAGE_WARN_MS);
   try {
-    acquireProcessLock(path.join(process.cwd(), 'data', 'bot.lock'));
+    const lockPath = path.join(process.cwd(), 'data', 'bot.lock');
+    acquireProcessLock(lockPath);
+    logger.info({ lock: lockPath }, 'Process lock acquired');
   } catch (error) {
     logger.error(error instanceof ProcessLockError ? error.message : 'Could not acquire the process lock');
     process.exit(1);
@@ -416,6 +424,7 @@ const runListener = async () => {
       minRecoveredValueLamports: solLamports(MIN_RECOVERED_VALUE_SOL),
       maxDustSells: MAX_DUST_SELLS,
       useWebsocket: PRICE_CHECK_WEBSOCKET,
+      dryRun: DRY_RUN,
     });
   }
 

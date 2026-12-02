@@ -11,6 +11,7 @@ import { bondingCurvePda, canonicalPumpPoolPda } from './pda';
 import { PumpPosition, PumpSwapPosition } from './positions';
 import { quoteBondingCurveSell, quotePumpSwapBuy, quotePumpSwapSell } from './quotes';
 import { cappedSellQuote } from './sell-guard';
+import { ExitLock } from './exit-lock';
 import { BONDING_CURVE_CREATOR_FEE_BPS, BONDING_CURVE_PROTOCOL_FEE_BPS, isSolQuoteMint, PUMPSWAP_CREATOR_FEE_BPS, PUMPSWAP_LP_FEE_BPS, PUMPSWAP_PROTOCOL_FEE_BPS } from './constants';
 
 export interface MonitorConfig {
@@ -26,6 +27,7 @@ export interface MonitorConfig {
   minRecoveredValueLamports: bigint;
   maxDustSells: number;
   useWebsocket: boolean;
+  dryRun: boolean;
 }
 
 interface Watched {
@@ -51,6 +53,7 @@ const FILE = path.join(process.cwd(), 'data', 'positions.json');
 export class PositionMonitor {
   private readonly watched = new Map<string, Watched>();
   private readonly subs = new Map<string, number>();
+  private readonly exitLock = new ExitLock();
   private timer?: NodeJS.Timeout;
 
   constructor(
@@ -78,6 +81,10 @@ export class PositionMonitor {
 
   isWatching(mint: string): boolean {
     return this.watched.has(mint);
+  }
+
+  openCount(): number {
+    return this.watched.size;
   }
 
   async onBuy(input: {
@@ -261,11 +268,18 @@ export class PositionMonitor {
       if (row.holdForGrowth && quote.real <= row.lastRealLamports) {
         row.quietSkips += 1;
         if (this.config.maxDustSells > 0 && row.quietSkips >= this.config.maxDustSells) {
-          logger.error(
-            { mint, realSol: solToString(quote.real), quietSkips: row.quietSkips },
-            'Position abandoned. Real SOL did not grow, so another sell would only spend fees.',
-          );
-          this.forget(mint, 'abandoned');
+          if (!this.exitLock.tryEnter(mint)) {
+            return;
+          }
+          try {
+            logger.error(
+              { mint, realSol: solToString(quote.real), quietSkips: row.quietSkips },
+              'Position abandoned. Real SOL did not grow, so another sell would only spend fees.',
+            );
+            this.forget(mint, 'abandoned');
+          } finally {
+            this.exitLock.finish(mint, true);
+          }
           return;
         }
         const delay = Math.min(300_000, this.config.sellRetryIntervalMs * Math.max(1, row.quietSkips));
@@ -276,15 +290,23 @@ export class PositionMonitor {
         });
         return;
       }
-      logger.info(
-        { mint, reason: decision.decision, pnlPercent, valueSol: solToString(quote.sol), entrySol: solToString(row.solIn) },
-        decision.decision === 'take-profit'
-          ? 'Take profit triggered. Sending the sell.'
-          : decision.decision === 'stop-loss'
-            ? 'Stop loss triggered. Sending the sell.'
-            : 'Price check timed out. Sending the sell.',
-      );
-      await this.sell(row, decision.decision, quote.real);
+      if (!this.exitLock.tryEnter(mint)) {
+        return;
+      }
+      let closed = false;
+      try {
+        logger.info(
+          { mint, reason: decision.decision, pnlPercent, valueSol: solToString(quote.sol), entrySol: solToString(row.solIn) },
+          decision.decision === 'take-profit'
+            ? 'Take profit triggered. Sending the sell.'
+            : decision.decision === 'stop-loss'
+              ? 'Stop loss triggered. Sending the sell.'
+              : 'Price check timed out. Sending the sell.',
+        );
+        closed = await this.sell(row, decision.decision, quote.real);
+      } finally {
+        this.exitLock.finish(mint, closed);
+      }
     } catch (error) {
       if (isTransientRpcError(error)) {
         return;
@@ -345,13 +367,13 @@ export class PositionMonitor {
     return { sol: cappedSellQuote(virtual, real), real };
   }
 
-  private async sell(row: Watched, reason: string, realLamports: bigint) {
+  private async sell(row: Watched, reason: string, realLamports: bigint): Promise<boolean> {
     row.selling = true;
     try {
       const balance = await this.tokenBalance(row);
       if (balance <= 0n) {
         this.forget(row.mint.toBase58(), 'balance is already zero');
-        return;
+        return true;
       }
       row.tokens = balance;
       const sold = row.swap
@@ -363,12 +385,12 @@ export class PositionMonitor {
       row.tokens = left;
       if (sold === 'abandoned') {
         this.forget(row.mint.toBase58(), 'abandoned');
-        return;
+        return true;
       }
-      if (left <= 0n) {
+      if (left <= 0n || (this.config.dryRun && sold === true)) {
         logger.info({ mint: row.mint.toBase58(), reason, entrySol: solToString(row.solIn) }, 'Position sold');
         this.forget(row.mint.toBase58(), reason);
-        return;
+        return true;
       }
       const delay = this.config.sellRetryIntervalMs;
       row.nextSellAtMs = Date.now() + delay;
@@ -391,15 +413,22 @@ export class PositionMonitor {
             retryInMs: delay,
           },
         );
-        return;
+        return false;
       }
       this.repeat(row, 'Sell did not clear the balance. It will be retried.', { retryInMs: delay }, 'error');
+      return false;
     } finally {
       row.selling = false;
     }
   }
 
   private async tokenBalance(row: Watched): Promise<bigint> {
+    if (this.config.dryRun) {
+      const virtual = this.trader.trackedDryRunTokens(row.mint.toBase58());
+      if (virtual !== undefined && virtual > 0n) {
+        return virtual;
+      }
+    }
     try {
       const ata = getAssociatedTokenAddressSync(row.mint, this.owner, false, row.tokenProgram);
       const balance = await this.connection.getTokenAccountBalance(ata);
@@ -420,6 +449,9 @@ export class PositionMonitor {
   }
 
   private forget(mint: string, reason: string) {
+    if (!this.watched.has(mint)) {
+      return;
+    }
     const sub = this.subs.get(mint);
     if (sub !== undefined) {
       this.connection.removeAccountChangeListener(sub).catch(() => undefined);

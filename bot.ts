@@ -175,6 +175,7 @@ export class Bot {
     minRecoveredValueLamports: bigint;
     maxDustSells: number;
     useWebsocket: boolean;
+    dryRun: boolean;
   }) {
     this.positionMonitor = new PositionMonitor(this.connection, this.pumpTrader, this.config.wallet.publicKey, config);
     this.positionMonitor.start();
@@ -249,6 +250,9 @@ export class Bot {
     }
 
     const mint = poolState.baseMint.toString();
+    if (this.skipRejected(mint)) {
+      return;
+    }
     if (!(await this.reserveCoversBuy(mint))) {
       return;
     }
@@ -321,6 +325,9 @@ export class Bot {
     let trackedSell = false;
     try {
       logger.trace({ mint: rawAccount.mint }, `Processing new token...`);
+      if (this.positionMonitor?.isWatching(rawAccount.mint.toString())) {
+        return;
+      }
       const amount = BigInt(rawAccount.amount.toString());
       if (this.positionMonitor && (tokenProgramId.equals(TOKEN_2022_PROGRAM_ID) || this.positions.get(rawAccount.mint.toString()))) {
         return;
@@ -608,6 +615,9 @@ export class Bot {
 
   public async buyPump(event: PumpCreateEvent) {
     const mint = event.mint.toBase58();
+    if (this.skipRejected(mint) || !this.slotFree(mint)) {
+      return;
+    }
     if (this.config.useSnipeList && !this.snipeListCache?.isInList(mint)) {
       logger.debug({ mint }, 'Skipping pump buy because token is not in a snipe list');
       return;
@@ -649,6 +659,11 @@ export class Bot {
   }
 
   public async buyPumpSwap(event: CreatePoolEvent) {
+    const hinted = event.baseMint.toBase58();
+    const hintedQuote = event.quoteMint.toBase58();
+    if (this.skipRejected(hinted) || this.skipRejected(hintedQuote) || !this.slotFree(hinted)) {
+      return;
+    }
     if (
       this.config.useSnipeList &&
       !this.snipeListCache?.isInList(event.baseMint.toBase58()) &&
@@ -669,6 +684,9 @@ export class Bot {
       return;
     }
     const mint = screened.position.mint.toBase58();
+    if (this.skipRejected(mint)) {
+      return;
+    }
     if (this.positions.get(mint) || !this.beginPosition(mint)) {
       return;
     }
@@ -695,18 +713,37 @@ export class Bot {
     }
   }
 
-  private beginPosition(mint: string): boolean {
+  private skipRejected(mint: string): boolean {
+    const prior = this.pumpTrader.rejection(mint);
+    if (!prior) {
+      return false;
+    }
+    logger.info({ mint }, `Skipping ${mint}: rejected earlier this session (${prior})`);
+    return true;
+  }
+
+  private slotFree(mint: string): boolean {
     if (!this.config.oneTokenAtATime) {
       return true;
     }
-    if (this.openPositionMint !== null || this.sellExecutionCount > 0) {
+    const openPositions = this.positionMonitor?.openCount() ?? 0;
+    if (this.openPositionMint !== null || this.sellExecutionCount > 0 || openPositions > 0) {
       logger.debug(
-        { mint, holding: this.openPositionMint },
+        { mint, holding: this.openPositionMint, openPositions },
         'Skipping buy because one token at a time is on and a position is already open',
       );
       return false;
     }
-    this.openPositionMint = mint;
+    return true;
+  }
+
+  private beginPosition(mint: string): boolean {
+    if (!this.slotFree(mint)) {
+      return false;
+    }
+    if (this.config.oneTokenAtATime) {
+      this.openPositionMint = mint;
+    }
     return true;
   }
 

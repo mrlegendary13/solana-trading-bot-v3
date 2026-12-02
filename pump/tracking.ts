@@ -45,6 +45,7 @@ interface MintFlow {
 export class BuyerTracker {
   private readonly byMint = new Map<string, MintFlow>();
   private readonly launchesByCreator = new Map<string, number>();
+  private readonly peakDevBuyPct = new Map<string, number>();
 
   noteCreate(mint: string, creator: string, slot: number) {
     const flow = this.flow(mint);
@@ -73,9 +74,23 @@ export class BuyerTracker {
     return this.launchesByCreator.get(creator) ?? 0;
   }
 
-  /** Records the create slot without counting another launch. Used for PumpSwap pools. */
+  noteDevBuy(mint: string, percent: number) {
+    const prev = this.peakDevBuyPct.get(mint) ?? 0;
+    if (percent > prev) {
+      this.peakDevBuyPct.set(mint, percent);
+    }
+  }
+
+  peakDevBuy(mint: string): number {
+    return this.peakDevBuyPct.get(mint) ?? 0;
+  }
+
+  /** Records the create slot without counting another launch. The bonding-curve slot is kept. */
   noteSlot(mint: string, slot: number) {
-    this.flow(mint).createSlot = slot;
+    const flow = this.flow(mint);
+    if (flow.createSlot === 0) {
+      flow.createSlot = slot;
+    }
   }
 
   stats(mint: string): { buys: number; sells: number; unique: number; sameSlotBuys: number; createSlot: number } {

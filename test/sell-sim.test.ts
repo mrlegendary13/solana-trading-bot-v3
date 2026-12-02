@@ -56,14 +56,50 @@ async function main() {
   const recipient = global?.buybackFeeRecipients[0];
   assert.ok(recipient);
   const payable = maxPayableSellAmount(curve.virtualTokenReserves, curve.virtualQuoteReserves, curve.realQuoteReserves);
-  const balance = await connection.getTokenAccountBalance(getAssociatedTokenAddressSync(MINT, HOLDER, false, mintInfo.owner));
-  const amount = BigInt(balance.value.amount);
-  assert.strictEqual(amount, 384661258242n);
+  let holder = HOLDER;
+  let amount = 0n;
+  try {
+    const balance = await connection.getTokenAccountBalance(getAssociatedTokenAddressSync(MINT, holder, false, mintInfo.owner));
+    amount = BigInt(balance.value.amount);
+  } catch {
+    amount = 0n;
+  }
+  if (amount === 0n) {
+    try {
+      const largest = await connection.getTokenLargestAccounts(MINT, 'confirmed');
+      const curvePk = bondingCurvePda(MINT);
+      for (const row of largest.value) {
+        if (BigInt(row.amount) <= payable) {
+          continue;
+        }
+        const info = await connection.getAccountInfo(new PublicKey(row.address));
+        if (!info || info.data.length < 64) {
+          continue;
+        }
+        const owner = new PublicKey(info.data.subarray(32, 64));
+        if (owner.equals(curvePk)) {
+          continue;
+        }
+        holder = owner;
+        amount = BigInt(row.amount);
+        break;
+      }
+    } catch (error) {
+      console.log(
+        `sell simulation skipped. The historical holder is gone and the public RPC refused a replacement lookup: ${error instanceof Error ? error.message : error}`,
+      );
+      return;
+    }
+    if (amount === 0n) {
+      console.log('sell simulation skipped. The historical holder is gone and no larger wallet is available.');
+      return;
+    }
+  }
   assert.ok(payable < amount);
-  const full = await simulate(HOLDER, mintInfo.owner, amount, recipient);
+  const full = await simulate(holder, mintInfo.owner, amount, recipient);
   const fullCustom = (full as { InstructionError?: [number, { Custom?: number }] })?.InstructionError?.[1]?.Custom;
   assert.strictEqual(fullCustom, 6024);
-  const one = await simulate(HOLDER, mintInfo.owner, payable, recipient);
+  const one = await simulate(holder, mintInfo.owner, payable, recipient);
   assert.strictEqual(one, null);
   console.log(`sell simulation passed. full balance overflows, one sell of ${payable.toString()} succeeds`);
 }
