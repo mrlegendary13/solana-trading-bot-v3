@@ -12,7 +12,7 @@ import { logger } from '../helpers/logger';
 import { sleep } from '../helpers/promises';
 import { watchAccountUntil } from '../helpers/price-watch';
 import { TransactionExecutor } from '../transactions';
-import { buyFailureShouldStop, sellFailureClass } from '../transactions/tx-error';
+import { buyFailureShouldStop, sellErrorFingerprint, sellFailureClass, sellRetryExhausted } from '../transactions/tx-error';
 import {
   BONDING_CURVE_CREATOR_FEE_BPS,
   BONDING_CURVE_PROTOCOL_FEE_BPS,
@@ -55,6 +55,7 @@ import {
 } from './quotes';
 import { QualityConfig, checkTokenQuality } from './quality';
 import { DryRunBalances } from './dry-run-balance';
+import { bundleBuyThenSell, dryRunSellableTokens, pumpFundingInstructions, pumpSwapFundingInstructions } from './round-trip';
 import { SessionRejects } from './reject-cache';
 import { cappedSellQuote, sellCoversCost, shouldAbandonPosition, transactionCostLamports } from './sell-guard';
 import { BuyerTracker, CreatorBlacklist } from './tracking';
@@ -108,6 +109,8 @@ export class PumpTrader {
   private readonly sellStats = new Map<string, { dust: number; fees: bigint }>();
   private readonly rejects = new SessionRejects();
   private readonly dryRunBalances = new DryRunBalances();
+  private readonly dryRunFunding = new Map<string, (tokens: bigint) => TransactionInstruction[]>();
+  private readonly identicalSells = new Map<string, { key: string; count: number }>();
 
   constructor(
     private readonly connection: Connection,
@@ -315,9 +318,10 @@ export class PumpTrader {
     }
 
     const filled = await this.fillFromSignature(attempt.signature, event.mint);
-    const tokensOut = filled?.tokens ?? expected;
+    const quoted = filled?.tokens ?? expected;
+    const tokensOut = this.config.dryRun ? dryRunSellableTokens(quoted) : quoted;
     if (this.config.dryRun) {
-      this.dryRunBalances.credit(mint, tokensOut);
+      this.rememberPumpFunding(mint, event.mint, tokenProgram, recipient, tokensOut);
     }
     logger.info({ mint, creator: event.creator.toBase58(), tokensOut: tokensOut.toString() }, 'Pump buy transaction confirmed');
     return { tokensOut, solIn: filled?.solIn, position };
@@ -535,15 +539,16 @@ export class PumpTrader {
       return { tokensOut: landed, position };
     }
     const filled = await this.fillFromSignature(attempt.signature, position.mint);
-    const tokensOut = filled?.tokens ?? expected;
+    const quoted = filled?.tokens ?? expected;
+    const tokensOut = this.config.dryRun ? dryRunSellableTokens(quoted) : quoted;
     if (this.config.dryRun) {
-      this.dryRunBalances.credit(mint, tokensOut);
+      this.rememberPumpSwapFunding(mint, position, buybackAta, tokensOut);
     }
     logger.info({ mint, tokensOut: tokensOut.toString() }, 'PumpSwap buy transaction confirmed');
     return { tokensOut, solIn: filled?.solIn, position };
   }
 
-  async sellPump(position: PumpPosition, amount: bigint, options?: { skipWatch?: boolean }): Promise<boolean | 'dust' | 'partial' | 'abandoned'> {
+  async sellPump(position: PumpPosition, amount: bigint, options?: { skipWatch?: boolean }): Promise<boolean | 'dust' | 'partial' | 'abandoned' | 'stuck' | 'unsimulatable'> {
     if (amount <= 0n) {
       return false;
     }
@@ -634,6 +639,7 @@ export class PumpTrader {
         ],
         covered: selling,
         close: selling >= balance,
+        stateKey: live.realQuoteReserves.toString(),
       };
     });
     if (cleared === 'migrated') {
@@ -644,13 +650,13 @@ export class PumpTrader {
       const left = await this.tokenBalance(position.mint, this.config.wallet.publicKey, position.baseTokenProgram);
       return this.sellPumpSwap(migrated, left > 0n ? left : amount, { skipWatch: true });
     }
-    if (cleared === true) {
+    if (cleared === true || cleared === 'unsimulatable') {
       this.positions.delete(position.mint.toBase58());
     }
     return cleared === true ? true : cleared === false ? false : cleared;
   }
 
-  async sellPumpSwap(position: PumpSwapPosition, amount: bigint, options?: { skipWatch?: boolean }): Promise<boolean | 'dust' | 'partial' | 'abandoned'> {
+  async sellPumpSwap(position: PumpSwapPosition, amount: bigint, options?: { skipWatch?: boolean }): Promise<boolean | 'dust' | 'partial' | 'abandoned' | 'stuck' | 'unsimulatable'> {
     if (amount <= 0n) {
       return false;
     }
@@ -712,9 +718,9 @@ export class PumpTrader {
         }),
         closeBaseAtaIx(NATIVE_MINT, this.config.wallet.publicKey, TOKEN_PROGRAM_ID),
       ];
-      return { instructions: sells, covered: balance, close: true };
+      return { instructions: sells, covered: balance, close: true, stateKey: `${reserves.realBase}:${reserves.realQuote}` };
     });
-    if (cleared === true) {
+    if (cleared === true || cleared === 'unsimulatable') {
       this.positions.delete(position.mint.toBase58());
     }
     return cleared === true ? true : cleared === false || cleared === 'migrated' ? false : cleared;
@@ -727,7 +733,7 @@ export class PumpTrader {
     buybackAta: PublicKey,
     feeBps: bigint,
     options?: { skipWatch?: boolean },
-  ): Promise<boolean | 'dust' | 'partial' | 'abandoned'> {
+  ): Promise<boolean | 'dust' | 'partial' | 'abandoned' | 'stuck' | 'unsimulatable'> {
     if (!options?.skipWatch) {
     await this.holdForExit(position.poolBaseTokenAccount, async () => {
       const reserves = await this.poolReserves(
@@ -775,9 +781,9 @@ export class PumpTrader {
         }),
         closeBaseAtaIx(NATIVE_MINT, this.config.wallet.publicKey, TOKEN_PROGRAM_ID),
       ];
-      return { instructions: sells, covered: balance, close: true };
+      return { instructions: sells, covered: balance, close: true, stateKey: `${reserves.realBase}:${reserves.realQuote}` };
     });
-    if (cleared === true) {
+    if (cleared === true || cleared === 'unsimulatable') {
       this.positions.delete(position.mint.toBase58());
     }
     return cleared === true ? true : cleared === false || cleared === 'migrated' ? false : cleared;
@@ -863,9 +869,13 @@ export class PumpTrader {
       balance: bigint,
       slippage: number,
     ) => Promise<
-      { instructions: TransactionInstruction[]; covered: bigint; close: boolean } | 'migrated' | 'dust' | 'abandoned' | null
+      | { instructions: TransactionInstruction[]; covered: bigint; close: boolean; stateKey?: string }
+      | 'migrated'
+      | 'dust'
+      | 'abandoned'
+      | null
     >,
-  ): Promise<boolean | 'migrated' | 'dust' | 'partial' | 'abandoned'> {
+  ): Promise<boolean | 'migrated' | 'dust' | 'partial' | 'abandoned' | 'stuck' | 'unsimulatable'> {
     const mintText = mint.toBase58();
     let slippage = this.config.sellSlippage;
     let failures = 0;
@@ -883,22 +893,26 @@ export class PumpTrader {
         logger.error({ mint: mintText }, 'Sell quote is unavailable. The balance was left in the wallet.');
         return false;
       }
-      const units = Math.min(1_400_000, 60_000 * planned.instructions.length + 40_000);
+      const funding = this.config.dryRun ? this.dryRunFunding.get(mintText) : undefined;
+      const body = funding ? bundleBuyThenSell(funding(planned.covered), planned.instructions) : planned.instructions;
+      const units = Math.min(1_400_000, Math.max(400_000, 60_000 * body.length + 40_000));
       const built = await this.compile([
         ...this.priorityFeeIxs(units),
-        ...planned.instructions,
-        ...(planned.close && this.config.closeEmptyTokenAccounts
+        ...body,
+        ...(planned.close && this.config.closeEmptyTokenAccounts && !funding
           ? [closeBaseAtaIx(mint, this.config.wallet.publicKey, tokenProgram)]
           : []),
       ]);
       logger.info(
-        { mint: mintText, tokens: planned.covered.toString(), slippage, chunks: planned.instructions.length },
+        { mint: mintText, tokens: planned.covered.toString(), slippage, bundled: Boolean(funding) },
         `Send sell transaction (${failures + 1}/${max})`,
       );
       const result = await this.txExecutor.executeAndConfirm(built.transaction, this.config.wallet, built.blockhash);
       if (result.confirmed) {
         if (this.config.dryRun) {
           const simulated = this.dryRunBalances.settle(mintText);
+          this.dryRunFunding.delete(mintText);
+          this.identicalSells.delete(mintText);
           logger.info(
             {
               mint: mintText,
@@ -913,6 +927,7 @@ export class PumpTrader {
         const left = await this.tokenBalance(mint, this.config.wallet.publicKey, tokenProgram);
         if (left <= 0n) {
           this.sellStats.delete(mintText);
+          this.identicalSells.delete(mintText);
           logger.info({ mint: mintText, signature: result.signature }, 'Confirmed sell tx');
           return true;
         }
@@ -923,24 +938,35 @@ export class PumpTrader {
         );
         return next;
       }
+      const failure = result.error ?? 'simulation failed';
+      if (funding) {
+        this.dryRunBalances.settle(mintText);
+        this.dryRunFunding.delete(mintText);
+        logger.error({ mint: mintText, error: failure }, `DRY_RUN sell not simulatable: ${failure}`);
+        return 'unsimulatable';
+      }
       logger.error(
-        { mint: mintText, signature: result.signature, error: result.error, attempt: failures + 1, max },
+        { mint: mintText, signature: result.signature, error: failure, attempt: failures + 1, max },
         'sell attempt failed',
       );
-      const klass = sellFailureClass(result.error);
+      const klass = sellFailureClass(failure);
+      const fingerprint = `${sellErrorFingerprint(failure)}|${balance.toString()}|${planned.stateKey ?? ''}|${slippage}`;
+      const previous = this.identicalSells.get(mintText);
+      const identicalCount = previous?.key === fingerprint ? previous.count + 1 : 1;
+      this.identicalSells.set(mintText, { key: fingerprint, count: identicalCount });
+      if (sellRetryExhausted({ fatal: klass === 'fatal', identicalCount })) {
+        logger.error(
+          { mint: mintText, error: failure, identicalCount },
+          'Sell failed with a program error. It will not be sent again unchanged.',
+        );
+        return 'stuck';
+      }
       if (klass === 'slippage') {
         const next = Math.min(100, slippage + Math.max(0, this.config.sellSlippageStep));
         logger.info({ mint: mintText, slippage: next }, 'Sell missed the minimum output. Requoting with wider slippage.');
         slippage = next;
         failures += 1;
         continue;
-      }
-      if (klass === 'fatal') {
-        logger.error(
-          { mint: mintText, error: result.error },
-          'Sell failed with a program error. It will not be sent again unchanged.',
-        );
-        return false;
       }
       failures += 1;
     }
@@ -1136,6 +1162,39 @@ export class PumpTrader {
   trackedDryRunTokens(mint: string): bigint | undefined {
     const amount = this.dryRunBalances.balance(mint);
     return amount !== undefined && amount > 0n ? amount : undefined;
+  }
+
+  private rememberPumpFunding(
+    mint: string,
+    mintKey: PublicKey,
+    tokenProgram: PublicKey,
+    recipient: PublicKey,
+    tokensOut: bigint,
+  ) {
+    this.dryRunBalances.credit(mint, tokensOut);
+    this.dryRunFunding.set(mint, (tokens) =>
+      pumpFundingInstructions({
+        user: this.config.wallet.publicKey,
+        mint: mintKey,
+        tokenProgram,
+        spendLamports: this.config.quoteLamports,
+        tokens,
+        buybackFeeRecipient: recipient,
+      }),
+    );
+  }
+
+  private rememberPumpSwapFunding(mint: string, position: PumpSwapPosition, buybackAta: PublicKey, tokensOut: bigint) {
+    this.dryRunBalances.credit(mint, tokensOut);
+    this.dryRunFunding.set(mint, (tokens) =>
+      pumpSwapFundingInstructions({
+        user: this.config.wallet.publicKey,
+        position,
+        spendLamports: this.config.quoteLamports,
+        tokens,
+        buybackAta,
+      }),
+    );
   }
 
   private skipRejected(mint: string): boolean {

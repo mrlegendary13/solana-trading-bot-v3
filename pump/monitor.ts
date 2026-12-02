@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { logger, serializeLogError } from '../helpers/logger';
 import { isTransientRpcError } from '../helpers/rpc-error';
-import { evaluateExit } from './exit';
+import { evaluateExit, exitShouldSend, ExitDecision } from './exit';
 import { PumpTrader } from './trader';
 import { decodeBondingCurve, decodePumpSwapPool } from './layout';
 import { bondingCurvePda, canonicalPumpPoolPda } from './pda';
@@ -46,6 +46,9 @@ interface Watched {
   lastRealLamports: bigint;
   holdForGrowth: boolean;
   quietSkips: number;
+  pendingExit: ExitDecision | null;
+  stuck: boolean;
+  stuckReal: bigint;
 }
 
 const FILE = path.join(process.cwd(), 'data', 'positions.json');
@@ -111,6 +114,9 @@ export class PositionMonitor {
       lastRealLamports: 0n,
       holdForGrowth: false,
       quietSkips: 0,
+      pendingExit: null,
+      stuck: false,
+      stuckReal: 0n,
     };
     this.watched.set(input.mint.toBase58(), row);
     this.persist();
@@ -171,6 +177,9 @@ export class PositionMonitor {
       lastRealLamports: 0n,
       holdForGrowth: false,
       quietSkips: 0,
+      pendingExit: null,
+      stuck: false,
+      stuckReal: 0n,
     };
     if (pool && (!curve || curve.complete)) {
       row.swap = swapFromPool(mint, poolPk, pool, tokenProgram);
@@ -257,15 +266,31 @@ export class PositionMonitor {
       if (decision.decision === 'hold') {
         return;
       }
-      if (row.nextSellAtMs > now) {
-        this.repeat(row, 'Exit is due, but the last sell is still in its retry wait.', {
-          reason: decision.decision,
-          pnlPercent,
-          retryInMs: row.nextSellAtMs - now,
-        });
+      if (row.stuck && (quote.real !== row.stuckReal || now >= row.nextSellAtMs)) {
+        row.stuck = false;
+      }
+      const action = exitShouldSend({
+        decision: decision.decision,
+        pending: row.pendingExit,
+        nowMs: now,
+        nextSellAtMs: row.nextSellAtMs,
+        stuck: row.stuck,
+      });
+      if (action === 'wait') {
+        this.repeat(
+          row,
+          row.stuck
+            ? 'Exit is due, but the sell is stuck on a program error and will not be resent unchanged.'
+            : 'Exit is due, but the last sell is still in its retry wait.',
+          {
+            reason: decision.decision,
+            pnlPercent,
+            retryInMs: Math.max(0, row.nextSellAtMs - now),
+          },
+        );
         return;
       }
-      if (row.holdForGrowth && quote.real <= row.lastRealLamports) {
+      if (row.holdForGrowth && quote.real <= row.lastRealLamports && decision.decision === 'timeout') {
         row.quietSkips += 1;
         if (this.config.maxDustSells > 0 && row.quietSkips >= this.config.maxDustSells) {
           if (!this.exitLock.tryEnter(mint)) {
@@ -303,6 +328,7 @@ export class PositionMonitor {
               ? 'Stop loss triggered. Sending the sell.'
               : 'Price check timed out. Sending the sell.',
         );
+        row.pendingExit = decision.decision;
         closed = await this.sell(row, decision.decision, quote.real);
       } finally {
         this.exitLock.finish(mint, closed);
@@ -367,7 +393,7 @@ export class PositionMonitor {
     return { sol: cappedSellQuote(virtual, real), real };
   }
 
-  private async sell(row: Watched, reason: string, realLamports: bigint): Promise<boolean> {
+  private async sell(row: Watched, reason: ExitDecision, realLamports: bigint): Promise<boolean> {
     row.selling = true;
     try {
       const balance = await this.tokenBalance(row);
@@ -383,15 +409,23 @@ export class PositionMonitor {
           : false;
       const left = await this.tokenBalance(row);
       row.tokens = left;
-      if (sold === 'abandoned') {
-        this.forget(row.mint.toBase58(), 'abandoned');
+      if (sold === 'abandoned' || sold === 'unsimulatable') {
+        this.forget(row.mint.toBase58(), sold);
         return true;
+      }
+      if (sold === 'stuck') {
+        row.stuck = true;
+        row.stuckReal = realLamports;
+        row.pendingExit = reason;
+        row.nextSellAtMs = Date.now() + 600_000;
+        return false;
       }
       if (left <= 0n || (this.config.dryRun && sold === true)) {
         logger.info({ mint: row.mint.toBase58(), reason, entrySol: solToString(row.solIn) }, 'Position sold');
         this.forget(row.mint.toBase58(), reason);
         return true;
       }
+      row.pendingExit = reason;
       const delay = this.config.sellRetryIntervalMs;
       row.nextSellAtMs = Date.now() + delay;
       if (sold === 'dust' || sold === 'partial') {
@@ -459,7 +493,7 @@ export class PositionMonitor {
     }
     this.watched.delete(mint);
     this.persist();
-    if (reason !== 'abandoned') {
+    if (reason !== 'abandoned' && reason !== 'unsimulatable') {
       logger.info({ mint, reason }, 'Position closed');
     }
   }
