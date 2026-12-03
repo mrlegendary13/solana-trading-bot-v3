@@ -967,6 +967,9 @@ export class PumpTrader {
     let failures = 0;
     const max = Math.max(1, this.config.maxSellRetries);
     while (failures < max) {
+      if (this.config.dryRun && this.dryRunFunding.has(mintText)) {
+        await this.requoteDryRunSell(mint);
+      }
       const balance = await this.tokenBalance(mint, this.config.wallet.publicKey, tokenProgram);
       if (balance <= 0n) {
         return true;
@@ -1253,9 +1256,11 @@ export class PumpTrader {
     this.blockhashes = cache;
   }
 
-  noteClosed(mint: string, reason: string, pnlLamports: bigint) {
+  noteClosed(mint: string, reason: string, pnlLamports: bigint | null) {
     this.reentry.noteExit(mint, Date.now(), reason);
-    this.stats.close(pnlLamports);
+    if (pnlLamports !== null) {
+      this.stats.close(pnlLamports);
+    }
     if (reason === 'stop-loss') {
       this.rejects.block(mint, 'stop-loss this session');
     }
@@ -1434,6 +1439,75 @@ export class PumpTrader {
     return amount !== undefined && amount > 0n ? amount : undefined;
   }
 
+  /**
+   * A dry-run sell still has to fund the token account inside the simulation, but the
+   * buy uses minOut 0. The sell size is 98% of a fresh quote, so a curve that moved
+   * after the original buy does not fail the simulation with a stale minimum.
+   */
+  private async requoteDryRunSell(mint: PublicKey): Promise<void> {
+    const key = mint.toBase58();
+    const position = this.positions.get(key);
+    if (!position) {
+      return;
+    }
+    try {
+      const spend = this.config.quoteLamports;
+      if (position.venue === 'pump') {
+        const live = await this.readCurve(mint);
+        if (!live || live.complete) {
+          return;
+        }
+        const global = await this.loadPumpGlobal();
+        const protocol = this.saneBps(global?.feeBasisPoints ?? 0n, BONDING_CURVE_PROTOCOL_FEE_BPS);
+        const creator = this.saneBps(live.creatorFeeBps, BONDING_CURVE_CREATOR_FEE_BPS);
+        const quoted = quoteBondingCurveBuy(
+          spend,
+          live.virtualTokenReserves,
+          live.virtualQuoteReserves,
+          protocol,
+          creator,
+        );
+        const sellable = dryRunSellableTokens(quoted);
+        if (sellable <= 0n) {
+          return;
+        }
+        this.dryRunBalances.credit(key, sellable);
+        this.dryRunCurve.set(key, {
+          tokensRemoved: quoted,
+          quoteAdded: bondingCurveQuoteAdded(spend, protocol, creator),
+        });
+        logger.info(
+          { mint: key, tokens: sellable.toString(), quoted: quoted.toString() },
+          'Dry-run sell requoted against the current curve',
+        );
+        return;
+      }
+      const poolInfo = await this.connection.getAccountInfo(position.pool, this.connection.commitment);
+      const pool = poolInfo ? decodePumpSwapPool(poolInfo.data as Buffer) : null;
+      const virtualQuote = pool && pool.virtualQuoteReserves > 0n ? pool.virtualQuoteReserves : position.virtualQuoteReserves;
+      const reserves = await this.poolReserves(position.poolBaseTokenAccount, position.poolQuoteTokenAccount, virtualQuote);
+      if (!reserves) {
+        return;
+      }
+      const feeBps =
+        PUMPSWAP_LP_FEE_BPS + PUMPSWAP_PROTOCOL_FEE_BPS + higherFee(position.creatorFeeBps, PUMPSWAP_CREATOR_FEE_BPS);
+      const real = position.tokenIsBase ? reserves.realQuote : reserves.realBase;
+      const valued = executablePumpSwapBuyValue(spend, reserves.base, reserves.quote, real, feeBps, position.tokenIsBase);
+      const sellable = dryRunSellableTokens(valued.tokens);
+      if (sellable <= 0n) {
+        return;
+      }
+      this.dryRunBalances.credit(key, sellable);
+      this.dryRunCurve.set(key, { tokensRemoved: valued.tokens, quoteAdded: pumpSwapQuoteAdded(spend, feeBps) });
+      logger.info(
+        { mint: key, tokens: sellable.toString(), quoted: valued.tokens.toString() },
+        'Dry-run sell requoted against the current pool',
+      );
+    } catch (error) {
+      logger.warn({ mint: key, error }, 'Dry-run sell kept the stored token amount. The bundled buy still uses minOut 0.');
+    }
+  }
+
   private rememberPumpFunding(
     mint: string,
     mintKey: PublicKey,
@@ -1449,13 +1523,13 @@ export class PumpTrader {
       tokensRemoved,
       quoteAdded: bondingCurveQuoteAdded(this.config.quoteLamports, protocolFeeBps, creatorFeeBps),
     });
-    this.dryRunFunding.set(mint, (tokens) =>
+    this.dryRunFunding.set(mint, () =>
       pumpFundingInstructions({
         user: this.config.wallet.publicKey,
         mint: mintKey,
         tokenProgram,
         spendLamports: this.config.quoteLamports,
-        tokens,
+        tokens: 0n,
         buybackFeeRecipient: recipient,
       }),
     );
@@ -1472,12 +1546,12 @@ export class PumpTrader {
       PUMPSWAP_LP_FEE_BPS + PUMPSWAP_PROTOCOL_FEE_BPS + higherFee(position.creatorFeeBps, PUMPSWAP_CREATOR_FEE_BPS);
     this.dryRunBalances.credit(mint, tokensOut);
     this.dryRunCurve.set(mint, { tokensRemoved, quoteAdded: pumpSwapQuoteAdded(this.config.quoteLamports, feeBps) });
-    this.dryRunFunding.set(mint, (tokens) =>
+    this.dryRunFunding.set(mint, () =>
       pumpSwapFundingInstructions({
         user: this.config.wallet.publicKey,
         position,
         spendLamports: this.config.quoteLamports,
-        tokens,
+        tokens: 0n,
         buybackAta,
       }),
     );

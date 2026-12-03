@@ -193,6 +193,7 @@ export class Bot {
     trailLockMinPnlPct: number;
     extendMinPnlPct: number;
     maxHoldMs: number;
+    reconcileIntervalMs: number;
   }) {
     this.positionMonitor = new PositionMonitor(this.connection, this.pumpTrader, this.config.wallet.publicKey, config);
     this.positionMonitor.start();

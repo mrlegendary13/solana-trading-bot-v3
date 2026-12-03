@@ -13,6 +13,7 @@ import { PumpPosition, PumpSwapPosition } from './positions';
 import { quoteBondingCurveSell, quotePumpSwapBuy, quotePumpSwapSell } from './quotes';
 import { cappedSellQuote } from './sell-guard';
 import { ExitLock } from './exit-lock';
+import { fillFromTransaction } from './fill';
 import { positionId } from './reentry';
 import { BONDING_CURVE_CREATOR_FEE_BPS, BONDING_CURVE_PROTOCOL_FEE_BPS, isSolQuoteMint, PUMPSWAP_CREATOR_FEE_BPS, PUMPSWAP_LP_FEE_BPS, PUMPSWAP_PROTOCOL_FEE_BPS } from './constants';
 
@@ -35,6 +36,7 @@ export interface MonitorConfig {
   trailLockMinPnlPct: number;
   extendMinPnlPct: number;
   maxHoldMs: number;
+  reconcileIntervalMs: number;
 }
 
 interface Watched {
@@ -64,6 +66,7 @@ interface Watched {
   lastQuote: bigint;
   extended: boolean;
   exitAttempted: boolean;
+  dropped: boolean;
 }
 
 const FILE = path.join(process.cwd(), 'data', 'positions.json');
@@ -73,6 +76,8 @@ export class PositionMonitor {
   private readonly subs = new Map<string, number>();
   private readonly exitLock = new ExitLock();
   private timer?: NodeJS.Timeout;
+  private reconcileTimer?: NodeJS.Timeout;
+  private exitTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly connection: Connection,
@@ -86,11 +91,26 @@ export class PositionMonitor {
     this.timer = setInterval(() => {
       void this.tickAll();
     }, interval);
+    this.exitTimer = setInterval(() => {
+      void this.recheckExits();
+    }, 2_000);
+    const reconcileEvery = this.config.reconcileIntervalMs;
+    if (reconcileEvery > 0) {
+      this.reconcileTimer = setInterval(() => {
+        void this.reconcile(true);
+      }, reconcileEvery);
+    }
   }
 
   stop() {
     if (this.timer) {
       clearInterval(this.timer);
+    }
+    if (this.exitTimer) {
+      clearInterval(this.exitTimer);
+    }
+    if (this.reconcileTimer) {
+      clearInterval(this.reconcileTimer);
     }
     for (const sub of this.subs.values()) {
       this.connection.removeAccountChangeListener(sub).catch(() => undefined);
@@ -142,6 +162,7 @@ export class PositionMonitor {
       lastQuote: input.solIn > 0n ? input.solIn : 1n,
       extended: false,
       exitAttempted: false,
+      dropped: false,
     };
     this.watched.set(input.mint.toBase58(), row);
     this.persist();
@@ -149,8 +170,9 @@ export class PositionMonitor {
     this.logOpened(row);
   }
 
-  async reconcile() {
+  async reconcile(periodic = false) {
     const programs = [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID];
+    let adopted = 0;
     for (const program of programs) {
       const accounts = await this.connection.getParsedTokenAccountsByOwner(this.owner, { programId: program });
       for (const account of accounts.value) {
@@ -159,17 +181,21 @@ export class PositionMonitor {
         if (amount <= 0n || info.mint === NATIVE_MINT.toBase58()) {
           continue;
         }
-        await this.adopt(new PublicKey(info.mint), program, amount);
+        if (await this.adopt(new PublicKey(info.mint), program, amount)) {
+          adopted += 1;
+        }
       }
     }
-    logger.info({ open: this.watched.size }, 'Rebuilt open positions from the wallet');
+    if (!periodic || adopted > 0) {
+      logger.info({ open: this.watched.size, adopted }, 'Rebuilt open positions from the wallet');
+    }
   }
 
-  private async adopt(mint: PublicKey, tokenProgram: PublicKey, tokens: bigint) {
+  private async adopt(mint: PublicKey, tokenProgram: PublicKey, tokens: bigint): Promise<boolean> {
     const key = mint.toBase58();
     if (this.watched.has(key)) {
       this.watched.get(key)!.tokens = tokens;
-      return;
+      return false;
     }
     const curveInfo = await this.connection.getAccountInfo(bondingCurvePda(mint));
     const curve = curveInfo ? decodeBondingCurve(curveInfo.data as Buffer) : null;
@@ -177,7 +203,7 @@ export class PositionMonitor {
     const poolInfo = !curve || curve.complete ? await this.connection.getAccountInfo(poolPk) : null;
     const pool = poolInfo ? decodePumpSwapPool(poolInfo.data as Buffer) : null;
     if (!curve && !pool) {
-      return;
+      return false;
     }
     const marked = await mark(this.connection, mint, tokens, curve, pool);
     if (marked < this.config.minRecoveredValueLamports) {
@@ -185,9 +211,10 @@ export class PositionMonitor {
         { mint: key, valueSol: solToString(marked), tokens: tokens.toString() },
         'Recovered position is below MIN_RECOVERED_VALUE_SOL. It will not be watched or sold.',
       );
-      return;
+      return false;
     }
-    const solIn = marked;
+    const basis = await this.buyCostBasis(mint, tokenProgram);
+    const solIn = basis ?? marked;
     const openedAtMs = Date.now();
     const venue = pool && (!curve || curve.complete) ? 'pumpswap' : 'pump';
     const row: Watched = {
@@ -215,6 +242,7 @@ export class PositionMonitor {
       lastQuote: solIn,
       extended: false,
       exitAttempted: false,
+      dropped: false,
     };
     if (pool && (!curve || curve.complete)) {
       row.swap = swapFromPool(mint, poolPk, pool, tokenProgram);
@@ -232,10 +260,43 @@ export class PositionMonitor {
     this.watched.set(key, row);
     this.persist();
     this.subscribe(row);
-    logger.info(
-      { mint: key, tokens: tokens.toString(), entrySol: solToString(solIn) },
-      'Recovered open position. Entry is marked to the current sell value so an old coin is not stop-sold immediately.',
-    );
+    if (basis === null) {
+      logger.info(
+        { mint: key, tokens: tokens.toString(), entrySol: solToString(solIn), markSol: solToString(marked) },
+        'Recovered open position. No buy transaction was found, so entry is the current sell value.',
+      );
+    } else {
+      logger.info(
+        { mint: key, tokens: tokens.toString(), entrySol: solToString(solIn), markSol: solToString(marked) },
+        'Recovered open position. Entry is the SOL from the buy transaction.',
+      );
+    }
+    return true;
+  }
+
+  private async buyCostBasis(mint: PublicKey, tokenProgram: PublicKey): Promise<bigint | null> {
+    try {
+      const ata = getAssociatedTokenAddressSync(mint, this.owner, false, tokenProgram);
+      const signatures = await this.connection.getSignaturesForAddress(ata, { limit: 20 });
+      let looked = 0;
+      for (const row of signatures) {
+        if (row.err || looked >= 8) {
+          continue;
+        }
+        looked += 1;
+        const tx = await this.connection.getTransaction(row.signature, { maxSupportedTransactionVersion: 0 });
+        if (!tx) {
+          continue;
+        }
+        const fill = fillFromTransaction(tx, this.owner, mint);
+        if (fill && fill.solIn > 0n && fill.tokens > 0n) {
+          return fill.solIn;
+        }
+      }
+    } catch (error) {
+      logger.debug({ mint: mint.toBase58(), error }, 'Could not read a buy cost basis for a recovered bag');
+    }
+    return null;
   }
 
   private subscribe(row: Watched) {
@@ -283,6 +344,9 @@ export class PositionMonitor {
         row.quoting = false;
       }
       const now = Date.now();
+      if (row.dropped || !this.watched.has(mint)) {
+        return;
+      }
       if (!quote) {
         this.warnQuoteGap(row, now);
         return;
@@ -315,7 +379,12 @@ export class PositionMonitor {
       row.streak = decision.streak;
       row.peakQuote = decision.peakQuoteSol;
       row.peakPnlBps = Math.max(row.peakPnlBps, decision.pnlBps);
-      row.lastQuote = quote.sol;
+      if (quote.sol > 0n) {
+        row.lastQuote = quote.sol;
+      }
+      if (row.dropped || !this.watched.has(mint)) {
+        return;
+      }
       if (row.selling) {
         return;
       }
@@ -333,7 +402,7 @@ export class PositionMonitor {
       }
       const pnlPercent = (decision.pnlBps / 100).toFixed(2);
       const pnlEvery = Math.max(0, this.config.pnlLogIntervalMs);
-      if (pnlEvery > 0 && now - row.lastPnlLogMs >= pnlEvery) {
+      if (quote.sol > 0n && pnlEvery > 0 && now - row.lastPnlLogMs >= pnlEvery) {
         row.lastPnlLogMs = now;
         logger.info(
           { mint, pnlPercent, valueSol: solToString(quote.sol), entrySol: solToString(row.solIn), tokens: row.tokens.toString() },
@@ -392,8 +461,15 @@ export class PositionMonitor {
         });
         return;
       }
-      if (!this.exitLock.tryEnter(row.id)) {
-        return;
+      if (!this.exitLock.tryEnter(row.id, now)) {
+        this.releaseStaleExitLock(row, now);
+        if (!this.exitLock.tryEnter(row.id, now)) {
+          this.repeat(row, 'Exit is due, but another sell still holds the exit lock.', {
+            lock: this.exitLock.phase(row.id),
+            ageMs: this.exitLock.ageMs(row.id, now),
+          });
+          return;
+        }
       }
       let closed = false;
       try {
@@ -590,18 +666,63 @@ export class PositionMonitor {
     logger[level]({ mint: row.mint.toBase58(), ...extra }, message);
   }
 
-  private forget(mint: string, reason: string) {
-    const row = this.watched.get(mint);
-    if (!row) {
+  private async recheckExits() {
+    const now = Date.now();
+    for (const [mint, row] of this.watched) {
+      if (row.dropped || row.selling) {
+        continue;
+      }
+      const phase = this.exitLock.phase(row.id);
+      const due = row.pendingExit !== null && now >= row.nextSellAtMs;
+      if (!phase && !due) {
+        continue;
+      }
+      await this.tick(mint);
+    }
+  }
+
+  private releaseStaleExitLock(row: Watched, now: number) {
+    const phase = this.exitLock.phase(row.id);
+    if (!phase) {
       return;
     }
+    const age = this.exitLock.ageMs(row.id, now);
+    const closedWhileOpen = phase === 'closed';
+    const exitFinished = phase === 'exiting' && !row.selling && age >= 15_000;
+    if (!closedWhileOpen && !exitFinished) {
+      return;
+    }
+    logger.warn(
+      { mint: row.mint.toBase58(), position: row.id, lock: phase, ageMs: age },
+      'Released a stale exit lock so the sell can be sent.',
+    );
+    this.exitLock.release(row.id);
+  }
+
+  private forget(mint: string, reason: string) {
+    const row = this.watched.get(mint);
+    if (!row || row.dropped) {
+      return;
+    }
+    row.dropped = true;
     const sub = this.subs.get(mint);
     if (sub !== undefined) {
       this.connection.removeAccountChangeListener(sub).catch(() => undefined);
       this.subs.delete(mint);
     }
     this.watched.delete(mint);
+    this.exitLock.release(row.id);
     this.persist();
+    const record = positionCloseRecord(reason);
+    const holdMs = Date.now() - row.openedAtMs;
+    if (!record.fills) {
+      logger.info(
+        { mint, position: row.id, reason, solIn: solToString(row.solIn), holdMs },
+        record.message,
+      );
+      this.trader.noteClosed(mint, reason, null);
+      return;
+    }
     const solOut = row.lastQuote;
     const pnlLamports = solOut - row.solIn;
     const pnlPct = row.solIn > 0n ? (Number(pnlLamports) * 100) / Number(row.solIn) : 0;
@@ -615,9 +736,9 @@ export class PositionMonitor {
         solOut: solToString(solOut),
         pnlPct: pnlPct.toFixed(2),
         peakPnlPct: peakPct,
-        holdMs: Date.now() - row.openedAtMs,
+        holdMs,
       },
-      'Position closed',
+      record.message,
     );
     this.trader.noteClosed(mint, reason, pnlLamports);
   }
@@ -677,6 +798,16 @@ function swapFromPool(mint: PublicKey, poolPk: PublicKey, pool: ReturnType<typeo
     virtualQuoteReserves: decoded.virtualQuoteReserves > 0n ? decoded.virtualQuoteReserves : 0n,
     tokenIsBase,
   };
+}
+
+const FILLED_EXITS = new Set(['take-profit', 'stop-loss', 'trailing-stop', 'timeout', 'max-hold', 'watchdog']);
+
+/** A filled exit books proceeds. Abandoned, unsimulatable, and empty balances do not. */
+export function positionCloseRecord(reason: string): { message: string; fills: boolean } {
+  if (FILLED_EXITS.has(reason)) {
+    return { message: 'Position closed', fills: true };
+  }
+  return { message: `Position not sold: ${reason}`, fills: false };
 }
 
 function solToString(lamports: bigint): string {

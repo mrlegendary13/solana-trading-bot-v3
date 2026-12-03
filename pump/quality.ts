@@ -1,6 +1,7 @@
 import { Connection, Finality, PublicKey } from '@solana/web3.js';
 import { ExtensionType, getExtensionData, getExtensionTypes } from '@solana/spl-token';
 import { BuyerTracker } from './tracking';
+import { logger } from '../helpers/logger';
 
 const MINT_SIZE = 82;
 
@@ -181,7 +182,14 @@ export async function checkTokenQuality(
       }
     }
     if (config.maxSingleHolderPct > 0 || config.maxTop10Pct > 0) {
-      const largest = await connection.getTokenLargestAccounts(mint, connection.commitment);
+      let largest;
+      try {
+        largest = await connection.getTokenLargestAccounts(mint, connection.commitment);
+      } catch (error) {
+        const reason = holderReadFailure(mint.toBase58(), error);
+        logger.warn({ mint: mint.toBase58(), err: reason }, 'getTokenLargestAccounts failed');
+        return reason;
+      }
       const supply = options.supply > 0n ? options.supply : mintData.readBigUInt64LE(36);
       const { top, top10 } = holderPercents(
         largest.value.map((row) => ({ address: row.address.toBase58(), amount: BigInt(row.amount) })),
@@ -201,6 +209,12 @@ export async function checkTokenQuality(
     return rugcheckReason(mint.toBase58(), config);
   }
   return null;
+}
+
+/** Text for a getTokenLargestAccounts failure. The mint is always in the string. */
+export function holderReadFailure(mint: string, error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return `holder read failed for ${mint}: ${message}`;
 }
 
 async function thisMint(connection: Connection, mint: PublicKey): Promise<Buffer | null> {

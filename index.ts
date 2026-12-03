@@ -100,6 +100,7 @@ import {
   MAX_DUST_SELLS,
   MAX_POSITION_SELL_FEES_SOL,
   MIN_RECOVERED_VALUE_SOL,
+  RECONCILE_INTERVAL_MS,
   MIN_SOL_RESERVE,
   RPC_OUTAGE_WARN_MS,
   WS_SILENCE_MS,
@@ -236,6 +237,7 @@ function printDetails(wallet: Keypair, quoteToken: Token, bot: Bot) {
   logger.info(`Max dust sells: ${MAX_DUST_SELLS}`);
   logger.info(`Min SOL reserve: ${MIN_SOL_RESERVE} SOL`);
   logger.info(`Min recovered value: ${MIN_RECOVERED_VALUE_SOL} SOL`);
+  logger.info(`Wallet reconcile interval: ${RECONCILE_INTERVAL_MS} ms`);
   logger.info(`Process lock: ${path.join(process.cwd(), 'data', 'bot.lock')}`);
 
   logger.info('- Snipe list -');
@@ -465,6 +467,7 @@ const runListener = async () => {
       trailLockMinPnlPct: TRAIL_LOCK_MIN_PNL_PCT,
       extendMinPnlPct: TIMEOUT_EXTEND_MIN_PNL_PCT,
       maxHoldMs: MAX_HOLD_MS,
+      reconcileIntervalMs: RECONCILE_INTERVAL_MS,
     });
   }
 

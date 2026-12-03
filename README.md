@@ -76,6 +76,8 @@ Raydium pool-size, burn, and socials filters do not run on pump venues. Mint ren
 - `AUTO_SELL` — sell when the wallet's token account changes. With `DRY_RUN`, the sell path runs from the quoted fill because no token account is created.
 - `MAX_SELL_RETRIES` — sell attempts. Slippage increases by `SELL_SLIPPAGE_STEP` each time, and the last attempt accepts any output.
 - `AUTO_SELL_DELAY` — milliseconds before the sell path starts.
+- `MIN_RECOVERED_VALUE_SOL` — do not watch a wallet token bag worth less than this. Default `0.003`.
+- `RECONCILE_INTERVAL_MS` — how often to adopt an untracked bag and put it under take-profit, stop-loss, and the trailing stop. Default `120000`. `0` checks only at startup. A bag uses the SOL from its buy transaction when that transaction can be read, and otherwise the current sell value.
 - `PRICE_CHECK_INTERVAL` — heartbeat, in milliseconds, for take-profit and stop-loss. `0` disables both.
 - `PRICE_CHECK_DURATION` — give up and sell after this many milliseconds.
 - `PRICE_CHECK_WEBSOCKET` — also reprice when the Raydium quote vault, bonding curve, or PumpSwap quote vault changes. Polling still runs if the socket dies.
@@ -197,7 +199,7 @@ Sender with an API key is 50 requests per second on every plan. The keyless `/fa
 
 A failed buy logs `buy attempt failed` with the signature and the simulation or confirmation error. `BuySlippageBelowMinTokensOut` (6042) is re-quoted and retried. Other program errors and `insufficient lamports` are not retried. `DRY_RUN=true` simulates the signed transaction and stops on the first successful simulation. Keep about 0.006 SOL free above `QUOTE_AMOUNT` for the token account, the pump volume account, and the priority fee. At 250,000 compute units and a compute price of 200,000 micro-lamports, the priority fee is 0.00005 SOL.
 
-Each open position logs `Position opened` with the SOL that actually went into the trade, the take-profit price, and the stop-loss price. Debug lines show the mark. `Sell triggered` names the reason (`take-profit`, `stop-loss`, or `timeout`). The same lines are written to `logs/YYYY-MM-DD.log`. On startup the bot rebuilds positions from the wallet's token balances. A recovered coin is marked at the current sell value so it is not stop-sold immediately. When a bonding curve graduates, the position switches to the canonical PumpSwap pool.
+Each open position logs `Position opened` with the SOL that actually went into the trade, the take-profit price, and the stop-loss price. Debug lines show the mark. `Sell triggered` names the reason (`take-profit`, `stop-loss`, or `timeout`). The same lines are written to `logs/YYYY-MM-DD.log`. On startup, and every `RECONCILE_INTERVAL_MS`, the bot adopts wallet token bags worth at least `MIN_RECOVERED_VALUE_SOL`. The entry is the buy transaction's SOL when that transaction can be read, and otherwise the current sell value. When a bonding curve graduates, the position switches to the canonical PumpSwap pool.
 
 ## Scripts
 

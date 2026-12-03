@@ -177,7 +177,9 @@ export const MAX_DUST_SELLS = envNum('MAX_DUST_SELLS', 3);
 // Fees spent on one position, in SOL, before it is abandoned. 0 disables the cap.
 export const MAX_POSITION_SELL_FEES_SOL = envNum('MAX_POSITION_SELL_FEES_SOL', 0.002);
 // Recovered token accounts worth less than this, in real SOL, are not watched.
-export const MIN_RECOVERED_VALUE_SOL = envNum('MIN_RECOVERED_VALUE_SOL', 0.01);
+export const MIN_RECOVERED_VALUE_SOL = envNum('MIN_RECOVERED_VALUE_SOL', 0.003);
+// How often to adopt untracked wallet token bags. 0 leaves adoption to startup only.
+export const RECONCILE_INTERVAL_MS = envNum('RECONCILE_INTERVAL_MS', 120_000);
 // SOL left untouched by buys so sells can pay fees and rent.
 export const MIN_SOL_RESERVE = envNum('MIN_SOL_RESERVE', 0.03);
 // One warning after the RPC has been unreachable for this long. Further failures stay quiet.
@@ -298,6 +300,7 @@ const KNOWN_SETTINGS = new Set([
   'MAX_DUST_SELLS',
   'MAX_POSITION_SELL_FEES_SOL',
   'MIN_RECOVERED_VALUE_SOL',
+  'RECONCILE_INTERVAL_MS',
   'MIN_SOL_RESERVE',
   'RPC_OUTAGE_WARN_MS',
   'WS_SILENCE_MS',
@@ -377,6 +380,7 @@ for (const [name, value] of [
   ['MAX_DUST_SELLS', MAX_DUST_SELLS],
   ['MAX_POSITION_SELL_FEES_SOL', MAX_POSITION_SELL_FEES_SOL],
   ['MIN_RECOVERED_VALUE_SOL', MIN_RECOVERED_VALUE_SOL],
+  ['RECONCILE_INTERVAL_MS', RECONCILE_INTERVAL_MS],
   ['MIN_SOL_RESERVE', MIN_SOL_RESERVE],
   ['RPC_OUTAGE_WARN_MS', RPC_OUTAGE_WARN_MS],
   ['WS_SILENCE_MS', WS_SILENCE_MS],

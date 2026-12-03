@@ -4,6 +4,7 @@ import { NATIVE_MINT, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID } from '@solana/sp
 import { evaluateExit, exitShouldSend } from '../pump/exit';
 import { ExitLock } from '../pump/exit-lock';
 import { AMM_BUY_EXACT_QUOTE_IN_V2, AMM_SELL_V2, BUY_EXACT_QUOTE_IN_V3, PUMP_AMM_PROGRAM_ID, PUMP_PROGRAM_ID, SELL_V3 } from '../pump/constants';
+import { positionCloseRecord } from '../pump/monitor';
 import { bundleBuyThenSell, dryRunSellableTokens, isWrapTransfer, pumpFundingInstructions, pumpSwapFundingInstructions } from '../pump/round-trip';
 import { sellFailureClass, sellRetryExhausted } from '../transactions/tx-error';
 import { PumpSwapPosition } from '../pump/positions';
@@ -103,6 +104,32 @@ async function main() {
   assert.ok(bundled[bundled.length - 1].data.subarray(0, 8).equals(SELL_V3));
   assert.ok(bundled[1].programId.equals(PUMP_PROGRAM_ID));
   assert.strictEqual(dryRunSellableTokens(113_207_289_044n), (113_207_289_044n * 98n) / 100n);
+  const loose = pumpFundingInstructions({
+    user,
+    mint,
+    tokenProgram: TOKEN_2022_PROGRAM_ID,
+    spendLamports: 50_000_000n,
+    tokens: 0n,
+    buybackFeeRecipient: recipient,
+  });
+  assert.strictEqual(loose[1].data.readBigUInt64LE(8), 50_000_000n);
+  assert.strictEqual(loose[1].data.readBigUInt64LE(16), 0n);
+  const moved = dryRunSellableTokens(80_000_000_000n);
+  assert.notStrictEqual(moved, dryRunSellableTokens(113_207_289_044n));
+  assert.strictEqual(positionCloseRecord('stop-loss').message, 'Position closed');
+  assert.strictEqual(positionCloseRecord('stop-loss').fills, true);
+  assert.strictEqual(positionCloseRecord('abandoned').fills, false);
+  assert.strictEqual(positionCloseRecord('unsimulatable').message, 'Position not sold: unsimulatable');
+  assert.strictEqual(positionCloseRecord('balance is already zero').fills, false);
+
+  const stale = new ExitLock();
+  assert.strictEqual(stale.tryEnter('CzxG1QKv:pump:1'), true);
+  stale.finish('CzxG1QKv:pump:1', true);
+  assert.strictEqual(stale.tryEnter('CzxG1QKv:pump:1'), false);
+  stale.release('CzxG1QKv:pump:1');
+  assert.strictEqual(stale.tryEnter('CzxG1QKv:pump:1'), true);
+  stale.finish('CzxG1QKv:pump:1', false);
+  assert.strictEqual(stale.phase('CzxG1QKv:pump:1'), undefined);
 
   const position: PumpSwapPosition = {
     venue: 'pumpswap',
