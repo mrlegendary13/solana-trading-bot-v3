@@ -48,6 +48,7 @@ interface Watched {
   streak: number;
   pump?: PumpPosition;
   swap?: PumpSwapPosition;
+  raydium?: { baseVault: PublicKey; quoteVault: PublicKey };
   selling: boolean;
   nextSellAtMs: number;
   lastPnlLogMs: number;
@@ -132,9 +133,10 @@ export class PositionMonitor {
     solIn: bigint;
     pump?: PumpPosition;
     swap?: PumpSwapPosition;
+    raydium?: { baseVault: PublicKey; quoteVault: PublicKey };
   }) {
     const openedAtMs = Date.now();
-    const venue = input.swap ? 'pumpswap' : 'pump';
+    const venue = input.raydium ? 'raydium' : input.swap ? 'pumpswap' : 'pump';
     const row: Watched = {
       mint: input.mint,
       tokenProgram: input.tokenProgram,
@@ -144,6 +146,7 @@ export class PositionMonitor {
       streak: 0,
       pump: input.pump,
       swap: input.swap,
+      raydium: input.raydium,
       selling: false,
       nextSellAtMs: 0,
       lastPnlLogMs: 0,
@@ -299,6 +302,23 @@ export class PositionMonitor {
     return null;
   }
 
+  private raydiumSeller?: (mint: PublicKey, amount: bigint) => Promise<boolean>;
+
+  setRaydiumSeller(seller: (mint: PublicKey, amount: bigint) => Promise<boolean>) {
+    this.raydiumSeller = seller;
+  }
+
+  private async sellRaydium(row: Watched, amount: bigint): Promise<boolean> {
+    if (!row.raydium || !this.raydiumSeller) {
+      return false;
+    }
+    const sold = await this.raydiumSeller(row.mint, amount);
+    if (sold) {
+      logger.info({ mint: row.mint.toBase58(), route: 'raydium' }, 'Sell route: Raydium');
+    }
+    return sold;
+  }
+
   private subscribe(row: Watched) {
     if (!this.config.useWebsocket) {
       return;
@@ -307,7 +327,11 @@ export class PositionMonitor {
     if (this.subs.has(key)) {
       return;
     }
-    const account = row.swap ? row.swap.poolQuoteTokenAccount : bondingCurvePda(row.mint);
+    const account = row.raydium
+      ? row.raydium.quoteVault
+      : row.swap
+        ? row.swap.poolQuoteTokenAccount
+        : bondingCurvePda(row.mint);
     try {
       const sub = this.connection.onAccountChange(account, () => {
         void this.tick(key);
@@ -515,6 +539,17 @@ export class PositionMonitor {
   }
 
   private async quote(row: Watched): Promise<{ sol: bigint; real: bigint } | null> {
+    if (row.raydium) {
+      const [base, quote] = await Promise.all([
+        this.connection.getTokenAccountBalance(row.raydium.baseVault, this.connection.commitment),
+        this.connection.getTokenAccountBalance(row.raydium.quoteVault, this.connection.commitment),
+      ]);
+      const baseAmount = BigInt(base.value.amount);
+      const quoteAmount = BigInt(quote.value.amount);
+      const gross = baseAmount + row.tokens <= 0n ? 0n : (quoteAmount * row.tokens) / (baseAmount + row.tokens);
+      const fee = (gross * 25n) / 10_000n;
+      return { sol: gross > fee ? gross - fee : 0n, real: quoteAmount };
+    }
     const curvePk = bondingCurvePda(row.mint);
     const curveInfo = await this.connection.getAccountInfo(curvePk);
     const curve = curveInfo ? decodeBondingCurve(curveInfo.data as Buffer) : null;
@@ -586,11 +621,23 @@ export class PositionMonitor {
         return true;
       }
       row.tokens = balance;
-      const sold = row.swap
-        ? await this.trader.sellPumpSwap(row.swap, balance, { skipWatch: true })
-        : row.pump
-          ? await this.trader.sellPump(row.pump, balance, { skipWatch: true })
-          : false;
+      if (await this.trader.attemptJupiterSell(row.mint, balance, row.lastQuote, false)) {
+        logger.info({ mint: row.mint.toBase58(), route: 'jupiter', reason }, 'Sell route: Jupiter');
+        this.forget(row.mint.toBase58(), reason);
+        return true;
+      }
+      const sold = row.raydium
+        ? await this.sellRaydium(row, balance)
+        : row.swap
+          ? await this.trader.sellPumpSwap(row.swap, balance, { skipWatch: true })
+          : row.pump
+            ? await this.trader.sellPump(row.pump, balance, { skipWatch: true })
+            : false;
+      if (sold !== true && (await this.trader.attemptJupiterSell(row.mint, balance, row.lastQuote, true))) {
+        logger.info({ mint: row.mint.toBase58(), route: 'jupiter', reason }, 'Sell route: Jupiter');
+        this.forget(row.mint.toBase58(), reason);
+        return true;
+      }
       const left = await this.tokenBalance(row);
       row.tokens = left;
       if (sold === 'abandoned' || sold === 'unsimulatable') {

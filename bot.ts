@@ -27,7 +27,9 @@ import BN from 'bn.js';
 import { WarpTransactionExecutor } from './transactions/warp-transaction-executor';
 import { JitoTransactionExecutor } from './transactions/jito-rpc-transaction-executor';
 import { TOKEN_ACCOUNT_RENT_LAMPORTS } from './pump/constants';
-import { closeBaseAtaIx, wrapSolIxs } from './pump/instructions';
+import { raydiumBuyInstructions, raydiumSellInstructions, sweepWrappedSol } from './pump/wsol-route';
+import { JupiterConfig } from './pump/jupiter';
+import { entryMomentumReason } from './pump/entry-check';
 import { CreatePoolEvent, PumpCreateEvent } from './pump/events';
 import { PumpFilterConfig } from './pump/filters';
 import { PositionBook } from './pump/positions';
@@ -91,6 +93,7 @@ export interface BotConfig {
   reentryCooldownMs: number;
   sellUnitPrice: number;
   repeatLogMs: number;
+  jupiter?: JupiterConfig;
 }
 
 export class Bot {
@@ -167,6 +170,7 @@ export class Bot {
         entryMaxRisePct: config.entryMaxRisePct,
         reentryCooldownMs: config.reentryCooldownMs,
         sellUnitPrice: config.sellUnitPrice,
+        jupiter: config.jupiter,
       },
       this.positions,
       config.buyers,
@@ -196,6 +200,7 @@ export class Bot {
     reconcileIntervalMs: number;
   }) {
     this.positionMonitor = new PositionMonitor(this.connection, this.pumpTrader, this.config.wallet.publicKey, config);
+    this.positionMonitor.setRaydiumSeller((mint, amount) => this.sellRaydiumHeld(mint, amount));
     this.positionMonitor.start();
     return this.positionMonitor.reconcile();
   }
@@ -210,19 +215,65 @@ export class Bot {
 
     if (this.config.dryRun) {
       logger.info('DRY_RUN is on. Transactions are signed locally and are not broadcast.');
-      return true;
     }
 
-    const balance = BigInt(await this.connection.getBalance(this.config.wallet.publicKey, this.connection.commitment));
-    const needed = quoteAtoms + 6_000_000n + this.config.minSolReserveLamports;
-    if (balance < needed) {
-      logger.error(
-        `Wallet SOL balance is below the buy size, rent, and MIN_SOL_RESERVE. Need ${needed} lamports, have ${balance}. Buys never spend the reserve, so sells keep fee and rent money. SOL is wrapped inside the swap when a venue needs WSOL.`,
-      );
+    await sweepWrappedSol(
+      this.connection,
+      this.config.wallet.publicKey,
+      async (instruction) => {
+        const latest = await this.connection.getLatestBlockhash(this.connection.commitment);
+        const message = new TransactionMessage({
+          payerKey: this.config.wallet.publicKey,
+          recentBlockhash: latest.blockhash,
+          instructions: [
+            ComputeBudgetProgram.setComputeUnitPrice({ microLamports: this.config.sellUnitPrice }),
+            ComputeBudgetProgram.setComputeUnitLimit({ units: 80_000 }),
+            instruction,
+          ],
+        }).compileToV0Message();
+        const tx = new VersionedTransaction(message);
+        tx.sign([this.config.wallet]);
+        const result = await this.txExecutor.executeAndConfirm(tx, this.config.wallet, latest);
+        return result.confirmed;
+      },
+      this.config.dryRun,
+    );
+
+    if (!this.config.dryRun) {
+      const balance = BigInt(await this.connection.getBalance(this.config.wallet.publicKey, this.connection.commitment));
+      const needed = quoteAtoms + 6_000_000n + this.config.minSolReserveLamports;
+      if (balance < needed) {
+        logger.error(
+          `Wallet SOL balance is below the buy size, rent, and MIN_SOL_RESERVE. Need ${needed} lamports, have ${balance}. Buys never spend the reserve, so sells keep fee and rent money. SOL is wrapped inside the swap when a venue needs WSOL.`,
+        );
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private readonly raydiumPools = new Map<string, LiquidityPoolKeysV4>();
+
+  private async sellRaydiumHeld(mint: PublicKey, amount: bigint): Promise<boolean> {
+    const poolKeys = this.raydiumPools.get(mint.toBase58());
+    if (!poolKeys || amount <= 0n) {
       return false;
     }
-
-    return true;
+    const tokenIn = new Token(TOKEN_PROGRAM_ID, poolKeys.baseMint, poolKeys.baseDecimals);
+    const tokenOut = this.config.quoteToken;
+    const ataIn = await getAssociatedTokenAddress(poolKeys.baseMint, this.config.wallet.publicKey);
+    const result = await this.swap(
+      poolKeys,
+      ataIn,
+      this.config.quoteAta,
+      tokenIn,
+      tokenOut,
+      new TokenAmount(tokenIn, new BN(amount.toString()), true),
+      this.config.sellSlippage,
+      this.config.wallet,
+      'sell',
+    );
+    return result.confirmed;
   }
 
   private pendingEntryMint: string | null = null;
@@ -250,7 +301,47 @@ export class Bot {
     return false;
   }
 
+  private async raydiumEntryOk(poolKeys: LiquidityPoolKeysV4): Promise<boolean> {
+    const delay = Math.max(0, this.config.entryConfirmDelayMs || 0);
+    if (delay <= 0) {
+      return true;
+    }
+    const read = async () => {
+      const balance = await this.connection.getTokenAccountBalance(poolKeys.quoteVault, this.connection.commitment);
+      return BigInt(balance.value.amount);
+    };
+    let first: bigint;
+    let second: bigint;
+    try {
+      first = await read();
+      await sleep(delay);
+      second = await read();
+    } catch (error) {
+      logger.info({ mint: poolKeys.baseMint.toBase58(), error }, 'Skipping Raydium buy: could not read the pool quote');
+      return false;
+    }
+    const reason = entryMomentumReason({
+      enabled: true,
+      firstValue: first,
+      decisionValue: second,
+      firstReal: first,
+      decisionReal: second,
+      maxDropPct: this.config.entryMaxDropPct,
+      maxRisePct: this.config.entryMaxRisePct,
+    });
+    if (reason) {
+      logger.info({ mint: poolKeys.baseMint.toBase58() }, `Skipping Raydium buy: ${reason}`);
+      this.pumpTrader.stats.skip(reason);
+      return false;
+    }
+    return true;
+  }
+
   public async buy(accountId: PublicKey, poolState: LiquidityStateV4) {
+    const mint = poolState.baseMint.toString();
+    if (isQuoteAssetMint(mint) || isQuoteAssetMint(poolState.quoteMint.toString())) {
+      return;
+    }
     logger.trace({ mint: poolState.baseMint }, `Processing new pool...`);
 
     if (this.config.useSnipeList && !this.snipeListCache?.isInList(poolState.baseMint.toString())) {
@@ -278,11 +369,13 @@ export class Bot {
       }
     }
 
-    const mint = poolState.baseMint.toString();
     if (this.skipRejected(mint)) {
       return;
     }
     if (!(await this.reserveCoversBuy(mint))) {
+      return;
+    }
+    if (!(await this.raydiumEntryOk(poolKeys))) {
       return;
     }
     if (!this.beginPosition(mint)) {
@@ -320,10 +413,29 @@ export class Bot {
                 mint: poolState.baseMint.toString(),
                 signature: result.signature,
                 url: `https://solscan.io/tx/${result.signature}?cluster=${NETWORK}`,
+                route: 'raydium',
               },
               this.config.dryRun ? 'DRY_RUN simulated Raydium buy' : `Confirmed buy tx`,
             );
-
+            this.raydiumPools.set(mint, poolKeys);
+            if (this.positionMonitor) {
+              let tokens = 0n;
+              try {
+                const held = await this.connection.getTokenAccountBalance(mintAta, this.connection.commitment);
+                tokens = BigInt(held.value.amount);
+              } catch {
+                tokens = 0n;
+              }
+              if (tokens > 0n || this.config.dryRun) {
+                await this.positionMonitor.onBuy({
+                  mint: poolState.baseMint,
+                  tokenProgram: TOKEN_PROGRAM_ID,
+                  tokens: tokens > 0n ? tokens : 1n,
+                  solIn: BigInt(this.config.quoteAmount.raw.toString()),
+                  raydium: { baseVault: poolKeys.baseVault, quoteVault: poolKeys.quoteVault },
+                });
+              }
+            }
             break;
           }
 
@@ -442,6 +554,7 @@ export class Bot {
                 mint: rawAccount.mint.toString(),
                 signature: result.signature,
                 url: `https://solscan.io/tx/${result.signature}?cluster=${NETWORK}`,
+                route: 'raydium',
               },
               `Confirmed sell tx`,
             );
@@ -464,6 +577,7 @@ export class Bot {
           logger.error({ mint: rawAccount.mint.toString(), error, attempt: i + 1 }, 'Sell attempt threw');
         }
       }
+      await this.pumpTrader.attemptJupiterSell(rawAccount.mint, amount, 0n, true);
     } catch (error) {
       logger.error({ mint: rawAccount.mint.toString(), error }, `Failed to sell token`);
     } finally {
@@ -517,6 +631,14 @@ export class Bot {
     );
 
     const spendsSol = this.config.quoteToken.mint.equals(NATIVE_MINT);
+    const spend = BigInt(amountIn.raw.toString());
+    const swapIxs = innerTransaction.instructions;
+    const venueIxs = !spendsSol
+      ? swapIxs
+      : direction === 'buy'
+        ? raydiumBuyInstructions(wallet.publicKey, spend, swapIxs)
+        : raydiumSellInstructions(wallet.publicKey, swapIxs);
+    const fee = direction === 'sell' ? this.config.sellUnitPrice : this.config.unitPrice;
     const messageV0 = new TransactionMessage({
       payerKey: wallet.publicKey,
       recentBlockhash: latestBlockhash.blockhash,
@@ -524,7 +646,7 @@ export class Bot {
         ...(this.isWarp || this.isJito
           ? []
           : [
-              ComputeBudgetProgram.setComputeUnitPrice({ microLamports: this.config.unitPrice }),
+              ComputeBudgetProgram.setComputeUnitPrice({ microLamports: fee }),
               ComputeBudgetProgram.setComputeUnitLimit({ units: this.config.unitLimit }),
             ]),
         ...(direction === 'buy'
@@ -537,19 +659,7 @@ export class Bot {
               ),
             ]
           : []),
-        ...(spendsSol && direction === 'buy' ? wrapSolIxs(wallet.publicKey, BigInt(amountIn.raw.toString())) : []),
-        ...(spendsSol && direction === 'sell'
-          ? [
-              createAssociatedTokenAccountIdempotentInstruction(
-                wallet.publicKey,
-                ataOut,
-                wallet.publicKey,
-                NATIVE_MINT,
-              ),
-            ]
-          : []),
-        ...innerTransaction.instructions,
-        ...(spendsSol ? [closeBaseAtaIx(NATIVE_MINT, wallet.publicKey, TOKEN_PROGRAM_ID)] : []),
+        ...venueIxs,
         ...(direction === 'sell' && includeClose
           ? [createCloseAccountInstruction(ataIn, wallet.publicKey, wallet.publicKey, [], tokenProgramId)]
           : []),

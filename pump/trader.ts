@@ -68,6 +68,7 @@ import { bundleBuyThenSell, dryRunSellableTokens, pumpFundingInstructions, pumpS
 import { SessionRejects } from './reject-cache';
 import { cappedSellQuote, sellCoversCost, shouldAbandonPosition, transactionCostLamports } from './sell-guard';
 import { BuyerTracker, CreatorBlacklist } from './tracking';
+import { chooseSellRoute, executeJupiterSell, JupiterConfig, jupiterFallbackAfterFailure, jupiterQuote } from './jupiter';
 
 export interface PumpTradeConfig {
   wallet: Keypair;
@@ -104,6 +105,7 @@ export interface PumpTradeConfig {
   entryMaxRisePct: number;
   reentryCooldownMs: number;
   sellUnitPrice: number;
+  jupiter?: JupiterConfig;
 }
 
 interface BuiltTransaction {
@@ -726,6 +728,7 @@ export class PumpTrader {
         covered: selling,
         close: selling >= balance,
         stateKey: live.realQuoteReserves.toString(),
+        outLamports: solOut,
       };
     });
     if (cleared === 'migrated') {
@@ -804,7 +807,7 @@ export class PumpTrader {
         }),
         closeBaseAtaIx(NATIVE_MINT, this.config.wallet.publicKey, TOKEN_PROGRAM_ID),
       ];
-      return { instructions: sells, covered: balance, close: true, stateKey: `${reserves.realBase}:${reserves.realQuote}` };
+      return { instructions: sells, covered: balance, close: true, stateKey: `${reserves.realBase}:${reserves.realQuote}`, outLamports: quoted };
     });
     if (cleared === true || cleared === 'unsimulatable') {
       this.positions.delete(position.mint.toBase58());
@@ -867,7 +870,7 @@ export class PumpTrader {
         }),
         closeBaseAtaIx(NATIVE_MINT, this.config.wallet.publicKey, TOKEN_PROGRAM_ID),
       ];
-      return { instructions: sells, covered: balance, close: true, stateKey: `${reserves.realBase}:${reserves.realQuote}` };
+      return { instructions: sells, covered: balance, close: true, stateKey: `${reserves.realBase}:${reserves.realQuote}`, outLamports: quoted };
     });
     if (cleared === true || cleared === 'unsimulatable') {
       this.positions.delete(position.mint.toBase58());
@@ -948,6 +951,50 @@ export class PumpTrader {
     return true;
   }
 
+  async attemptJupiterSell(mint: PublicKey, amount: bigint, nativeOut: bigint, nativeFailed: boolean): Promise<boolean> {
+    const jupiter = this.config.jupiter;
+    if (!jupiter?.enabled || amount <= 0n) {
+      return false;
+    }
+    const quote = await jupiterQuote({
+      inputMint: mint.toBase58(),
+      amount,
+      slippageBps: jupiter.slippageBps,
+      apiBase: jupiter.apiBase,
+      apiKey: jupiter.apiKey,
+      timeoutMs: jupiter.timeoutMs,
+    });
+    const route = chooseSellRoute({
+      nativeOut,
+      jupiterOut: quote?.outAmount ?? null,
+      nativeFailed,
+      preferBps: jupiter.preferBps,
+    });
+    if (route !== 'jupiter') {
+      if (nativeFailed && !quote) {
+        logger.info({ mint: mint.toBase58() }, 'Jupiter has no route for this mint. The native sell stays in charge.');
+      }
+      return false;
+    }
+    const sold = await executeJupiterSell({
+      connection: this.connection,
+      wallet: this.config.wallet,
+      executor: this.txExecutor,
+      mint,
+      amount,
+      config: jupiter,
+      dryRun: this.config.dryRun,
+    });
+    if (sold === true && this.config.dryRun) {
+      this.dryRunBalances.settle(mint.toBase58());
+      this.dryRunFunding.delete(mint.toBase58());
+    }
+    if (sold === true) {
+      logger.info({ mint: mint.toBase58(), route: 'jupiter' }, 'Sell route: Jupiter');
+    }
+    return sold === true;
+  }
+
   private async drainBalance(
     mint: PublicKey,
     tokenProgram: PublicKey,
@@ -955,7 +1002,7 @@ export class PumpTrader {
       balance: bigint,
       slippage: number,
     ) => Promise<
-      | { instructions: TransactionInstruction[]; covered: bigint; close: boolean; stateKey?: string }
+      | { instructions: TransactionInstruction[]; covered: bigint; close: boolean; stateKey?: string; outLamports?: bigint }
       | 'migrated'
       | 'dust'
       | 'abandoned'
@@ -965,7 +1012,52 @@ export class PumpTrader {
     const mintText = mint.toBase58();
     let slippage = this.config.sellSlippage;
     let failures = 0;
+    let jupiterTried = false;
     const max = Math.max(1, this.config.maxSellRetries);
+    const tryJupiter = async (amount: bigint, nativeOut: bigint, nativeFailed: boolean): Promise<boolean> => {
+      if (!this.config.jupiter?.enabled || jupiterTried) {
+        return false;
+      }
+      const quote = await jupiterQuote({
+        inputMint: mintText,
+        amount,
+        slippageBps: this.config.jupiter.slippageBps,
+        apiBase: this.config.jupiter.apiBase,
+        apiKey: this.config.jupiter.apiKey,
+        timeoutMs: this.config.jupiter.timeoutMs,
+      });
+      const route = chooseSellRoute({
+        nativeOut,
+        jupiterOut: quote?.outAmount ?? null,
+        nativeFailed,
+        preferBps: this.config.jupiter.preferBps,
+      });
+      if (route !== 'jupiter') {
+        if (nativeFailed && !quote) {
+          logger.info({ mint: mintText }, 'Jupiter has no route for this mint. The native sell stays in charge.');
+        }
+        return false;
+      }
+      jupiterTried = true;
+      const sold = await executeJupiterSell({
+        connection: this.connection,
+        wallet: this.config.wallet,
+        executor: this.txExecutor,
+        mint,
+        amount,
+        config: this.config.jupiter,
+        dryRun: this.config.dryRun,
+      });
+      if (sold === true) {
+        if (this.config.dryRun) {
+          this.dryRunBalances.settle(mintText);
+          this.dryRunFunding.delete(mintText);
+        }
+        logger.info({ mint: mintText, route: 'jupiter' }, 'Sell route: Jupiter');
+        return true;
+      }
+      return false;
+    };
     while (failures < max) {
       if (this.config.dryRun && this.dryRunFunding.has(mintText)) {
         await this.requoteDryRunSell(mint);
@@ -982,6 +1074,9 @@ export class PumpTrader {
         logger.error({ mint: mintText }, 'Sell quote is unavailable. The balance was left in the wallet.');
         return false;
       }
+      if (await tryJupiter(planned.covered, planned.outLamports ?? 0n, false)) {
+        return true;
+      }
       const funding = this.config.dryRun ? this.dryRunFunding.get(mintText) : undefined;
       const rawBody = funding ? bundleBuyThenSell(funding(planned.covered), planned.instructions) : planned.instructions;
       const body = rawBody.map((ix) => this.sellAccounts.apply(mintText, ix));
@@ -996,10 +1091,10 @@ export class PumpTrader {
         ],
         true,
       );
-      logger.info(
-        { mint: mintText, tokens: planned.covered.toString(), slippage, bundled: Boolean(funding) },
-        `Send sell transaction (${failures + 1}/${max})`,
-      );
+        logger.info(
+          { mint: mintText, tokens: planned.covered.toString(), slippage, bundled: Boolean(funding), route: 'native' },
+          `Send sell transaction (${failures + 1}/${max})`,
+        );
       const result = await this.txExecutor.executeAndConfirm(built.transaction, this.config.wallet, built.blockhash);
       if (result.confirmed) {
         if (this.config.dryRun) {
@@ -1042,6 +1137,9 @@ export class PumpTrader {
         { mint: mintText, signature: result.signature, error: failure, attempt: failures + 1, max },
         'sell attempt failed',
       );
+      if (await tryJupiter(planned.covered, planned.outLamports ?? 0n, jupiterFallbackAfterFailure(failure) || failures + 1 >= max)) {
+        return true;
+      }
       const klass = sellFailureClass(failure);
       const fingerprint = `${sellErrorFingerprint(failure)}|${balance.toString()}|${planned.stateKey ?? ''}|${slippage}`;
       const previous = this.identicalSells.get(mintText);

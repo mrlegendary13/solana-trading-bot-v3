@@ -57,7 +57,7 @@ Still present, and intentional:
 
 ### Venues
 
-- `ENABLE_RAYDIUM` — new Raydium AMM v4 pools.
+- `ENABLE_RAYDIUM` — Raydium AMM v4. Default off in `.env.example`. Pump.fun coins graduate to PumpSwap. Raydium LaunchLab is the other pump-like launcher and graduates to CPMM, which this build does not swap. AMM v4 wraps and unwraps native SOL inside the buy and the sell. Startup closes leftover WSOL and does not require that account to exist.
 - `ENABLE_PUMPFUN` — new pump.fun bonding curves (`buy_exact_quote_in_v3` / `sell_v3`).
 - `ENABLE_PUMPSWAP` — new canonical PumpSwap graduation pools (`buy_exact_quote_in_v2` / `sell_v2`).
 
@@ -127,7 +127,9 @@ The replay buys 0.02 SOL with 5% entry slippage and 0.0003 SOL of round-trip fee
 - `TIMEOUT_EXTEND_MIN_PNL_PCT` / `MAX_HOLD_MS` — at `PRICE_CHECK_DURATION`, a position still up by at least the extend percent is not sold. The trailing stop runs until `MAX_HOLD_MS`.
 - `ENTRY_CONFIRM_DELAY_MS` / `ENTRY_MAX_DROP_PCT` / `ENTRY_MAX_RISE_PCT` — wait, fetch fresh reserves, and re-quote the executable sell value of the planned buy before sending it. Skip when that value, real SOL, or price is down by more than the drop percent, or when any of those rose by more than the rise percent. `ENTRY_CONFIRM_DELAY_MS=0` disables the check. `ENTRY_MAX_RISE_PCT=0` disables only the chase guard.
 - `REENTRY_COOLDOWN_MS` — no buy of a mint that exited, on either venue, until this elapses. A stop-loss blocks that mint for the rest of the session.
-- `SELL_COMPUTE_UNIT_PRICE` — priority fee for sells, in micro-lamports. Defaults to twice `COMPUTE_UNIT_PRICE`.
+- `SELL_COMPUTE_UNIT_PRICE` — priority fee for sells, in micro-lamports. Defaults to twice `COMPUTE_UNIT_PRICE`. Jupiter sells use the same price.
+- `ENABLE_JUPITER_SELL` — after the native sell, or when Jupiter's quote is better by `JUPITER_PREFER_BPS`, sell through Jupiter and unwrap back to native SOL. A mint with no route keeps the native retry. Default off unless set. The example turns it on.
+- `JUPITER_SLIPPAGE_BPS` / `JUPITER_TIMEOUT_MS` / `JUPITER_PREFER_BPS` — 1500 bps, 1500 ms, and 100 bps. `JUPITER_API_KEY` is optional.
 - `SELL_SLIPPAGE` — starting sell slippage percent.
 - `SELL_SLIPPAGE_STEP` — added on each failed sell, capped at 99 until the final attempt.
 
