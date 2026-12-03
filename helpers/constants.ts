@@ -4,7 +4,7 @@ import fs from 'fs';
 import { Commitment } from '@solana/web3.js';
 import { logger } from './logger';
 
-dotenv.config();
+dotenv.config({ override: false });
 
 const retrieveEnvVariable = (variableName: string, logger: Logger) => {
   const variable = process.env[variableName] || '';
@@ -52,11 +52,9 @@ const envStr = (name: string, fallback: string) => {
   return value.trim();
 };
 
-// Wallet. Record mode never signs, so a key is not required.
+// Wallet. Record mode never reads the key, even when .env contains one.
 export const RECORD_MODE = envBool('RECORD_MODE', false);
-export const PRIVATE_KEY = RECORD_MODE && !(process.env.PRIVATE_KEY || '').trim()
-  ? ''
-  : retrieveEnvVariable('PRIVATE_KEY', logger);
+export const PRIVATE_KEY = RECORD_MODE ? '' : retrieveEnvVariable('PRIVATE_KEY', logger);
 
 // Connection
 export const NETWORK = 'mainnet-beta';
@@ -214,6 +212,10 @@ export const SELL_COMPUTE_UNIT_PRICE = envNum('SELL_COMPUTE_UNIT_PRICE', COMPUTE
 export const RECORD_SAMPLE_MS = envNum('RECORD_SAMPLE_MS', 2_000);
 export const RECORD_DURATION_MS = envNum('RECORD_DURATION_MS', 300_000);
 export const RECORD_MAX_CONCURRENT = envNum('RECORD_MAX_CONCURRENT', 40);
+// Hard cap for the recorder process. The trader keeps its own limiter.
+export const RECORD_MAX_RPS = envNum('RECORD_MAX_RPS', 8);
+export const RECORD_RPC_ENDPOINT = envStr('RECORD_RPC_ENDPOINT', '');
+export const RECORD_RPC_WEBSOCKET_ENDPOINT = envStr('RECORD_RPC_WEBSOCKET_ENDPOINT', '');
 
 const KNOWN_SETTINGS = new Set([
   'PRIVATE_KEY',
@@ -326,6 +328,9 @@ const KNOWN_SETTINGS = new Set([
   'RECORD_SAMPLE_MS',
   'RECORD_DURATION_MS',
   'RECORD_MAX_CONCURRENT',
+  'RECORD_MAX_RPS',
+  'RECORD_RPC_ENDPOINT',
+  'RECORD_RPC_WEBSOCKET_ENDPOINT',
 ]);
 
 function failSetting(message: string): never {
@@ -413,6 +418,9 @@ for (const [name, value] of [
   if (!Number.isFinite(value) || value < 0) {
     failSetting(`${name} must be a number that is zero or greater`);
   }
+}
+if (!Number.isFinite(RECORD_MAX_RPS) || RECORD_MAX_RPS < 1) {
+  failSetting('RECORD_MAX_RPS must be a number that is 1 or greater');
 }
 for (const name of [
   'ONE_TOKEN_AT_A_TIME',

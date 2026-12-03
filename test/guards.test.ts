@@ -4,7 +4,7 @@ import os from 'os';
 import path from 'path';
 import { evaluateExit } from '../pump/exit';
 import { cappedSellQuote, sellCoversCost, shouldAbandonPosition, transactionCostLamports } from '../pump/sell-guard';
-import { acquireProcessLock, ProcessLockError } from '../helpers/process-lock';
+import { acquireProcessLock, ProcessLockError, recordLockPath, tradingLockPath } from '../helpers/process-lock';
 import { isTransientRpcError } from '../helpers/rpc-error';
 
 const cost = transactionCostLamports(250_000, 200_000);
@@ -87,6 +87,27 @@ assert.strictEqual(isTransientRpcError(new Error('Custom program error: 6024')),
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bot-lock-'));
 const lockPath = path.join(dir, 'bot.lock');
+const recordPath = path.join(dir, 'record.lock');
+assert.notStrictEqual(tradingLockPath(dir), recordLockPath(dir));
+assert.strictEqual(path.basename(tradingLockPath(dir)), 'bot.lock');
+assert.strictEqual(path.basename(recordLockPath(dir)), 'record.lock');
+const trader = acquireProcessLock(tradingLockPath(dir), 'trader');
+const recorder = acquireProcessLock(recordLockPath(dir), 'recorder');
+assert.throws(() => acquireProcessLock(tradingLockPath(dir), 'trader'), (error: unknown) => {
+  assert.ok(error instanceof ProcessLockError);
+  assert.match((error as Error).message, /trader/);
+  return true;
+});
+assert.throws(() => acquireProcessLock(recordLockPath(dir), 'recorder'), (error: unknown) => {
+  assert.ok(error instanceof ProcessLockError);
+  assert.match((error as Error).message, /recorder/);
+  return true;
+});
+trader.release();
+recorder.release();
+assert.strictEqual(fs.existsSync(tradingLockPath(dir)), false);
+assert.strictEqual(fs.existsSync(recordLockPath(dir)), false);
+
 const first = acquireProcessLock(lockPath);
 assert.throws(() => acquireProcessLock(lockPath), ProcessLockError);
 first.release();

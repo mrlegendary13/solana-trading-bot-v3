@@ -3,7 +3,10 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { PublicKey } from '@solana/web3.js';
+import dotenv from 'dotenv';
 import { baselineEntry, momentumEntry, rankRules, roundTripLamports, simulateMint } from '../pump/backtest';
+import { logFileName } from '../helpers/log-path';
+import { recordMinIntervalMs, rejectWalletRpc } from '../helpers/rpc-limit';
 import {
   buildSample,
   dueForSample,
@@ -16,6 +19,34 @@ import {
 } from '../pump/record-format';
 
 assert.strictEqual(fallbackRpcPerSec(40, 2000), 20);
+assert.strictEqual(recordMinIntervalMs(8), 125);
+assert.strictEqual(logFileName(false, '2026-12-03'), '2026-12-03.log');
+assert.strictEqual(logFileName(true, '2026-12-03'), 'record-2026-12-03.log');
+const guarded = rejectWalletRpc({
+  getBalance: () => 'wallet',
+  getParsedTokenAccountsByOwner: () => 'tokens',
+  getAccountInfo: () => 'market',
+});
+assert.throws(() => guarded.getBalance(), /RECORD_MODE tried to call getBalance/);
+assert.throws(() => guarded.getParsedTokenAccountsByOwner(), /getParsedTokenAccountsByOwner/);
+assert.strictEqual(guarded.getAccountInfo(), 'market');
+
+const previousRecordMode = process.env.RECORD_MODE;
+const envDir = fs.mkdtempSync(path.join(os.tmpdir(), 'record-env-'));
+const envFile = path.join(envDir, '.env');
+fs.writeFileSync(envFile, 'RECORD_MODE=false\n');
+process.env.RECORD_MODE = 'true';
+dotenv.config({ path: envFile, override: false });
+assert.strictEqual(process.env.RECORD_MODE, 'true');
+delete process.env.RECORD_MODE;
+dotenv.config({ path: envFile, override: false });
+assert.strictEqual(process.env.RECORD_MODE, 'false');
+if (previousRecordMode === undefined) {
+  delete process.env.RECORD_MODE;
+} else {
+  process.env.RECORD_MODE = previousRecordMode;
+}
+fs.rmSync(envDir, { recursive: true, force: true });
 assert.strictEqual(dueForSample(0, 500, 2000), true);
 assert.strictEqual(dueForSample(1_000, 2_999, 2000), false);
 assert.strictEqual(dueForSample(1_000, 3_000, 2000), true);

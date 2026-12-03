@@ -1,11 +1,17 @@
 import fs from 'fs';
 import path from 'path';
+import dotenv from 'dotenv';
 import pino from 'pino';
 import { describeRpcError } from './rpc-error';
+import { logFileName } from './log-path';
+
+dotenv.config({ override: false });
 
 const logDir = path.join(process.cwd(), 'logs');
 fs.mkdirSync(logDir, { recursive: true });
-const logFile = path.join(logDir, `${new Date().toISOString().slice(0, 10)}.log`);
+
+const recordMode = (process.env.RECORD_MODE || '').trim().toLowerCase() === 'true';
+const logFile = path.join(logDir, logFileName(recordMode, new Date().toISOString().slice(0, 10)));
 
 const transport = pino.transport({
   targets: [

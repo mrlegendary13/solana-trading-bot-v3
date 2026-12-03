@@ -28,13 +28,22 @@ function readPid(lockPath: string): number {
 /**
  * Exclusive lock via O_EXCL, which works on Windows and Unix.
  * A lock whose pid is not running is removed and taken.
+ * The trader and the recorder use different files, so one of each can run in the same folder.
  */
-export function acquireProcessLock(lockPath: string): { release: () => void } {
+export function tradingLockPath(root = process.cwd()): string {
+  return path.join(root, 'data', 'bot.lock');
+}
+
+export function recordLockPath(root = process.cwd()): string {
+  return path.join(root, 'data', 'record.lock');
+}
+
+export function acquireProcessLock(lockPath: string, role = 'trader'): { release: () => void } {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fd = fs.openSync(lockPath, 'wx');
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: Date.now() }));
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, role, startedAt: Date.now() }));
       fs.closeSync(fd);
       let released = false;
       const release = () => {
@@ -59,7 +68,7 @@ export function acquireProcessLock(lockPath: string): { release: () => void } {
       const pid = readPid(lockPath);
       if (processAlive(pid)) {
         throw new ProcessLockError(
-          `Another bot is already running (pid ${pid}). Stop that process before starting another.`,
+          `Another ${role} is already running (pid ${pid}). Stop that process before starting another.`,
         );
       }
       try {
@@ -69,5 +78,5 @@ export function acquireProcessLock(lockPath: string): { release: () => void } {
       }
     }
   }
-  throw new ProcessLockError('Could not acquire the process lock.');
+  throw new ProcessLockError(`Could not acquire the ${role} process lock.`);
 }

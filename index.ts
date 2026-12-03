@@ -119,17 +119,20 @@ import {
   RECORD_SAMPLE_MS,
   RECORD_DURATION_MS,
   RECORD_MAX_CONCURRENT,
+  RECORD_MAX_RPS,
+  RECORD_RPC_ENDPOINT,
+  RECORD_RPC_WEBSOCKET_ENDPOINT,
 } from './helpers';
 import { version } from './package.json';
 import { WarpTransactionExecutor } from './transactions/warp-transaction-executor';
 import { JitoTransactionExecutor } from './transactions/jito-rpc-transaction-executor';
 import { DryRunTransactionExecutor } from './transactions/dry-run-transaction-executor';
 import { BuyerTracker, CreatorBlacklist } from './pump/tracking';
-import { limitConnection } from './helpers/rpc-limit';
+import { limitConnection, recordMinIntervalMs, rejectWalletRpc, RpcLimitOptions } from './helpers/rpc-limit';
 import { rpcFetch, setRpcOutageWarnMs } from './helpers/rpc-fetch';
 import { BlockhashCache } from './helpers/blockhash-cache';
 import { attachWebsocketLogs } from './helpers/rpc-socket';
-import { acquireProcessLock, ProcessLockError } from './helpers/process-lock';
+import { acquireProcessLock, ProcessLockError, recordLockPath, tradingLockPath } from './helpers/process-lock';
 import { loadStaticPumpAccounts } from './pump/static-accounts';
 import { MintRecorder } from './pump/recorder';
 
@@ -149,9 +152,14 @@ const rpcOptions = {
   staticCache,
 };
 
-function openConnection(endpoint: string, websocket: boolean): Connection {
+function openConnection(
+  endpoint: string,
+  websocket: string | false,
+  options: RpcLimitOptions,
+  blockWallet: boolean,
+): Connection {
   const raw = new Connection(endpoint, {
-    wsEndpoint: websocket ? RPC_WEBSOCKET_ENDPOINT : undefined,
+    wsEndpoint: websocket || undefined,
     commitment: COMMITMENT_LEVEL,
     fetch: rpcFetch,
     disableRetryOnRateLimit: true,
@@ -159,11 +167,31 @@ function openConnection(endpoint: string, websocket: boolean): Connection {
   if (websocket) {
     attachWebsocketLogs(raw);
   }
-  return limitConnection(raw, rpcOptions);
+  const guarded = blockWallet ? rejectWalletRpc(raw) : raw;
+  return limitConnection(guarded, options);
 }
 
-const connection = openConnection(RPC_ENDPOINT, true);
-const sendConnection = SEND_RPC_ENDPOINT ? openConnection(SEND_RPC_ENDPOINT, false) : connection;
+const recordGapMs = recordMinIntervalMs(RECORD_MAX_RPS);
+const { staticCache: _traderCache, ...recordRpcOptions } = rpcOptions;
+const connection = RECORD_MODE
+  ? openConnection(
+      RECORD_RPC_ENDPOINT || RPC_ENDPOINT,
+      RECORD_RPC_WEBSOCKET_ENDPOINT || RPC_WEBSOCKET_ENDPOINT,
+      {
+        ...recordRpcOptions,
+        minIntervalMs: recordGapMs,
+        heavyIntervalMs: Math.max(recordGapMs, RPC_HEAVY_INTERVAL_MS),
+        maxConcurrency: 2,
+        sendIntervalMs: recordGapMs,
+      },
+      true,
+    )
+  : openConnection(RPC_ENDPOINT, RPC_WEBSOCKET_ENDPOINT, rpcOptions, false);
+const sendConnection = RECORD_MODE
+  ? connection
+  : SEND_RPC_ENDPOINT
+    ? openConnection(SEND_RPC_ENDPOINT, false, rpcOptions, false)
+    : connection;
 
 function printDetails(wallet: Keypair, quoteToken: Token, bot: Bot) {
   logger.info(`
@@ -243,7 +271,7 @@ function printDetails(wallet: Keypair, quoteToken: Token, bot: Bot) {
   logger.info(`Min SOL reserve: ${MIN_SOL_RESERVE} SOL`);
   logger.info(`Min recovered value: ${MIN_RECOVERED_VALUE_SOL} SOL`);
   logger.info(`Wallet reconcile interval: ${RECONCILE_INTERVAL_MS} ms`);
-  logger.info(`Process lock: ${path.join(process.cwd(), 'data', 'bot.lock')}`);
+  logger.info(`Process lock: ${tradingLockPath()}`);
 
   logger.info('- Snipe list -');
   logger.info(`Snipe list: ${botConfig.useSnipeList}`);
@@ -306,8 +334,8 @@ const runListener = async () => {
   logger.level = LOG_LEVEL;
   setRpcOutageWarnMs(RPC_OUTAGE_WARN_MS);
   try {
-    const lockPath = path.join(process.cwd(), 'data', 'bot.lock');
-    acquireProcessLock(lockPath);
+    const lockPath = RECORD_MODE ? recordLockPath() : tradingLockPath();
+    acquireProcessLock(lockPath, RECORD_MODE ? 'recorder' : 'trader');
     logger.info({ lock: lockPath }, 'Process lock acquired');
   } catch (error) {
     logger.error(error instanceof ProcessLockError ? error.message : 'Could not acquire the process lock');
@@ -316,7 +344,13 @@ const runListener = async () => {
   logger.info('Bot is starting...');
 
   if (RECORD_MODE) {
-    logger.info('RECORD_MODE is on. The bot will not buy, sell, or read a private key.');
+    if (PRIVATE_KEY.trim()) {
+      logger.error('RECORD_MODE refused to start because a private key is loaded.');
+      process.exit(1);
+    }
+    logger.info(
+      `RECORD_MODE is on. No wallet, no private key, no sells. RPC cap ${RECORD_MAX_RPS}/s. Lock ${recordLockPath()}.`,
+    );
     const buyers = new BuyerTracker();
     const recorder = new MintRecorder(connection, buyers, {
       dir: path.join(process.cwd(), 'records'),
