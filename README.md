@@ -45,6 +45,7 @@ Still present, and intentional:
 ### Bot
 
 - `LOG_LEVEL` — pino level. Example: `info`.
+- `CONSOLE_MODE` — `quiet` or `normal`. The example uses `quiet`. Unset stays `normal`. Quiet hides skip, filter, reject, and `Position PnL` lines from the console. Warnings, errors, the startup banner, buys, sells, position open/close, exit triggers, and the 10-minute session summary stay. The recorder console keeps summaries and errors the same way. The log file is not filtered.
 - `ONE_TOKEN_AT_A_TIME` — only one open position at a time. Filters do not take this slot. It is taken when a buy is sent (or simulated) and released when that attempt finishes, including dry-run, errors, and timeouts. A dry-run pump position stays open through the simulated price watch and simulated sell. The skip log names the mint that is holding the slot.
 - `PRE_LOAD_EXISTING_MARKETS` — load existing OpenBook markets at startup. Do not use this on a public RPC. Raydium only.
 - `CACHE_NEW_MARKETS` — subscribe to new OpenBook markets. Raydium only.

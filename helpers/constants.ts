@@ -64,6 +64,19 @@ export const RPC_WEBSOCKET_ENDPOINT = retrieveEnvVariable('RPC_WEBSOCKET_ENDPOIN
 
 // Bot
 export const LOG_LEVEL = retrieveEnvVariable('LOG_LEVEL', logger);
+function readConsoleMode(): 'quiet' | 'normal' {
+  const value = process.env.CONSOLE_MODE;
+  if (value === undefined || value.trim() === '') {
+    return 'normal';
+  }
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'quiet' || normalized === 'normal') {
+    return normalized;
+  }
+  logger.error(`CONSOLE_MODE must be quiet or normal, got "${value.trim()}"`);
+  process.exit(1);
+}
+export const CONSOLE_MODE = readConsoleMode();
 export const ONE_TOKEN_AT_A_TIME = retrieveEnvVariable('ONE_TOKEN_AT_A_TIME', logger) === 'true';
 export const COMPUTE_UNIT_LIMIT = Number(retrieveEnvVariable('COMPUTE_UNIT_LIMIT', logger));
 export const COMPUTE_UNIT_PRICE = Number(retrieveEnvVariable('COMPUTE_UNIT_PRICE', logger));
@@ -230,6 +243,7 @@ const KNOWN_SETTINGS = new Set([
   'RPC_WEBSOCKET_ENDPOINT',
   'SEND_RPC_ENDPOINT',
   'LOG_LEVEL',
+  'CONSOLE_MODE',
   'ONE_TOKEN_AT_A_TIME',
   'COMPUTE_UNIT_LIMIT',
   'COMPUTE_UNIT_PRICE',
