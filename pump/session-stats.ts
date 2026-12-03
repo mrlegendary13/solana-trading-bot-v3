@@ -27,6 +27,10 @@ export class SessionStats {
 
 function skipBucket(reason: string): string {
   const text = reason.toLowerCase();
+  if (text.includes('executable sell value rose')) return 'executable value rose';
+  if (text.includes('real sol rose')) return 'real SOL rose';
+  if (text.includes('price rose')) return 'price rose';
+  if (text.includes('price dropped')) return 'price dropped';
   if (text.includes('executable sell value')) return 'executable value dropped';
   if (text.includes('real sol dropped') || text.includes('real sol fell')) return 'real SOL dropped';
   if (text.includes('re-entry')) return 're-entry cooldown';

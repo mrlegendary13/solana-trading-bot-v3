@@ -22,6 +22,8 @@ export interface ExitState {
   peakQuoteSol?: bigint;
   trailingActivatePct?: number;
   trailingStopPct?: number;
+  /** Once the trail is armed, the stop is at least this PnL percent. 0 disables the floor. */
+  trailLockMinPnlPct?: number;
   extendMinPnlPct?: number;
   maxHoldMs?: number;
 }
@@ -48,7 +50,8 @@ function pnlPoints(bps: number): number {
 /**
  * Stop loss and an enabled take profit outrank the timeout.
  * Take profit percent 0 disables the hard target.
- * Once PnL reaches the trailing activation, a drop of `trailingStopPct` points from the peak sells.
+ * Once PnL reaches the trailing activation, sell when it falls to
+ * max(peak - trailingStopPct, trailLockMinPnlPct). The hard stop loss still wins below that.
  * A timeout with PnL still above the extend floor becomes a hold until maxHoldMs, with the trailing stop live.
  */
 export function evaluateExit(state: ExitState): ExitResult {
@@ -56,6 +59,7 @@ export function evaluateExit(state: ExitState): ExitResult {
   const age = state.nowMs - state.openedAtMs;
   const activate = state.trailingActivatePct ?? 0;
   const trailGap = state.trailingStopPct ?? 0;
+  const trailFloor = state.trailLockMinPnlPct ?? 0;
   let peak = state.peakQuoteSol && state.peakQuoteSol > 0n ? state.peakQuoteSol : state.solIn;
   if (state.quoteSol > peak) {
     peak = state.quoteSol;
@@ -82,7 +86,8 @@ export function evaluateExit(state: ExitState): ExitResult {
     }
   }
 
-  if (armed && trailGap > 0 && pnlPoints(pnl) <= pnlPoints(peakBps) - trailGap) {
+  const trailStop = trailFloor > 0 ? Math.max(pnlPoints(peakBps) - trailGap, trailFloor) : pnlPoints(peakBps) - trailGap;
+  if (armed && trailGap > 0 && pnlPoints(pnl) <= trailStop) {
     return { decision: 'trailing-stop', streak: 0, pnlBps: pnl, peakQuoteSol: peak, extended: false };
   }
 

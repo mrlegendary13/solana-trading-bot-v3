@@ -59,8 +59,12 @@ export function bondingCurveQuoteAdded(
 }
 
 /**
- * Tokens bought with `spend`, then the SOL those tokens sell for after the buy
- * has moved the curve. The sell is capped at the real SOL the curve can pay.
+ * Tokens `spend` buys on these reserves, then the SOL those tokens sell for on
+ * the same reserves. The sell is capped at the real SOL the curve can pay.
+ *
+ * The buy is not applied to the reserves first. Doing that cancels the
+ * constant product and the result is only the fee, the same number on every
+ * curve that can pay it.
  */
 export function executablePumpBuyValue(
   spend: bigint,
@@ -74,12 +78,8 @@ export function executablePumpBuyValue(
   if (tokens <= 0n) {
     return { tokens: 0n, sellLamports: 0n };
   }
-  const added = bondingCurveQuoteAdded(spend, protocolFeeBps, creatorFeeBps);
-  const postToken = virtualToken > tokens ? virtualToken - tokens : 1n;
-  const postQuote = virtualQuote + added;
-  const postReal = realQuote + added;
-  const sold = quoteBondingCurveSell(tokens, postToken, postQuote, protocolFeeBps, creatorFeeBps);
-  return { tokens, sellLamports: cappedSellQuote(sold, postReal) };
+  const sold = quoteBondingCurveSell(tokens, virtualToken, virtualQuote, protocolFeeBps, creatorFeeBps);
+  return { tokens, sellLamports: cappedSellQuote(sold, realQuote) };
 }
 
 /** Largest raw sell whose gross quote out does not exceed the SOL actually in the curve. */
@@ -139,7 +139,11 @@ export function pumpSwapQuoteAdded(spendableQuoteIn: bigint, totalFeeBps: bigint
   return (spendableQuoteIn * 10_000n) / (10_000n + totalFeeBps);
 }
 
-/** Tokens bought, then the SOL those tokens sell for after the pool has taken the buy. */
+/**
+ * Tokens `spend` buys on these pool reserves, then the SOL those tokens sell
+ * for on the same reserves. The buy is not folded back into the pool: that
+ * cancels the constant product and ignores how deep the pool is.
+ */
 export function executablePumpSwapBuyValue(
   spend: bigint,
   baseReserve: bigint,
@@ -154,17 +158,10 @@ export function executablePumpSwapBuyValue(
   if (tokens <= 0n) {
     return { tokens: 0n, sellLamports: 0n };
   }
-  const added = pumpSwapQuoteAdded(spend, totalFeeBps);
-  if (tokenIsBase) {
-    const postBase = baseReserve > tokens ? baseReserve - tokens : 1n;
-    const postQuote = quoteReserve + added;
-    const sold = quotePumpSwapSell(tokens, postBase, postQuote, totalFeeBps);
-    return { tokens, sellLamports: cappedSellQuote(sold, realSol + added) };
-  }
-  const postQuote = quoteReserve > tokens ? quoteReserve - tokens : 1n;
-  const postBase = baseReserve + added;
-  const sold = quotePumpSwapBuy(tokens, postBase, postQuote, totalFeeBps);
-  return { tokens, sellLamports: cappedSellQuote(sold, realSol + added) };
+  const sold = tokenIsBase
+    ? quotePumpSwapSell(tokens, baseReserve, quoteReserve, totalFeeBps)
+    : quotePumpSwapBuy(tokens, baseReserve, quoteReserve, totalFeeBps);
+  return { tokens, sellLamports: cappedSellQuote(sold, realSol) };
 }
 
 export function quotePumpSwapSell(

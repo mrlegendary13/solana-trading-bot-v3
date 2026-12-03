@@ -87,6 +87,7 @@ export interface BotConfig {
   maxSellFeesLamports: bigint;
   entryConfirmDelayMs: number;
   entryMaxDropPct: number;
+  entryMaxRisePct: number;
   reentryCooldownMs: number;
   sellUnitPrice: number;
   repeatLogMs: number;
@@ -163,6 +164,7 @@ export class Bot {
         minSolReserveLamports: config.minSolReserveLamports,
         entryConfirmDelayMs: config.entryConfirmDelayMs,
         entryMaxDropPct: config.entryMaxDropPct,
+        entryMaxRisePct: config.entryMaxRisePct,
         reentryCooldownMs: config.reentryCooldownMs,
         sellUnitPrice: config.sellUnitPrice,
       },
@@ -188,6 +190,7 @@ export class Bot {
     dryRun: boolean;
     trailingActivatePct: number;
     trailingStopPct: number;
+    trailLockMinPnlPct: number;
     extendMinPnlPct: number;
     maxHoldMs: number;
   }) {

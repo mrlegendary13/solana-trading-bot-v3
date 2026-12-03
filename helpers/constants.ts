@@ -190,12 +190,16 @@ export const REPEAT_LOG_MS = envNum('REPEAT_LOG_MS', 60_000);
 export const REENTRY_COOLDOWN_MS = envNum('REENTRY_COOLDOWN_MS', 1_800_000);
 // Wait and re-quote before a buy. 0 disables the momentum check.
 export const ENTRY_CONFIRM_DELAY_MS = envNum('ENTRY_CONFIRM_DELAY_MS', 1_500);
-// Skip the buy when the re-quoted price is this many percent below the first price.
+// Skip the buy when the re-quoted executable value, real SOL, or price is this many percent below the first look.
 export const ENTRY_MAX_DROP_PCT = envNum('ENTRY_MAX_DROP_PCT', 5);
+// Skip the buy when real SOL, the executable value, or price rose by more than this during the confirm window. 0 disables it.
+export const ENTRY_MAX_RISE_PCT = envNum('ENTRY_MAX_RISE_PCT', 15);
 // Arm the trailing stop after this PnL percent. 0 disables it.
 export const TRAILING_STOP_ACTIVATE_PCT = envNum('TRAILING_STOP_ACTIVATE_PCT', 15);
 // Sell when PnL falls this many points from the peak after the trailing stop arms.
-export const TRAILING_STOP_PCT = envNum('TRAILING_STOP_PCT', 10);
+export const TRAILING_STOP_PCT = envNum('TRAILING_STOP_PCT', 6);
+// Once the trail is armed, do not trail-sell below this PnL percent. 0 disables the floor.
+export const TRAIL_LOCK_MIN_PNL_PCT = envNum('TRAIL_LOCK_MIN_PNL_PCT', 5);
 // At the timeout, keep a winner and let the trailing stop work until MAX_HOLD_MS.
 export const TIMEOUT_EXTEND_MIN_PNL_PCT = envNum('TIMEOUT_EXTEND_MIN_PNL_PCT', 10);
 export const MAX_HOLD_MS = envNum('MAX_HOLD_MS', 600_000);
@@ -301,8 +305,10 @@ const KNOWN_SETTINGS = new Set([
   'REENTRY_COOLDOWN_MS',
   'ENTRY_CONFIRM_DELAY_MS',
   'ENTRY_MAX_DROP_PCT',
+  'ENTRY_MAX_RISE_PCT',
   'TRAILING_STOP_ACTIVATE_PCT',
   'TRAILING_STOP_PCT',
+  'TRAIL_LOCK_MIN_PNL_PCT',
   'TIMEOUT_EXTEND_MIN_PNL_PCT',
   'MAX_HOLD_MS',
   'SELL_COMPUTE_UNIT_PRICE',
@@ -378,8 +384,10 @@ for (const [name, value] of [
   ['REENTRY_COOLDOWN_MS', REENTRY_COOLDOWN_MS],
   ['ENTRY_CONFIRM_DELAY_MS', ENTRY_CONFIRM_DELAY_MS],
   ['ENTRY_MAX_DROP_PCT', ENTRY_MAX_DROP_PCT],
+  ['ENTRY_MAX_RISE_PCT', ENTRY_MAX_RISE_PCT],
   ['TRAILING_STOP_ACTIVATE_PCT', TRAILING_STOP_ACTIVATE_PCT],
   ['TRAILING_STOP_PCT', TRAILING_STOP_PCT],
+  ['TRAIL_LOCK_MIN_PNL_PCT', TRAIL_LOCK_MIN_PNL_PCT],
   ['TIMEOUT_EXTEND_MIN_PNL_PCT', TIMEOUT_EXTEND_MIN_PNL_PCT],
   ['MAX_HOLD_MS', MAX_HOLD_MS],
   ['SELL_COMPUTE_UNIT_PRICE', SELL_COMPUTE_UNIT_PRICE],

@@ -107,8 +107,10 @@ import {
   REENTRY_COOLDOWN_MS,
   ENTRY_CONFIRM_DELAY_MS,
   ENTRY_MAX_DROP_PCT,
+  ENTRY_MAX_RISE_PCT,
   TRAILING_STOP_ACTIVATE_PCT,
   TRAILING_STOP_PCT,
+  TRAIL_LOCK_MIN_PNL_PCT,
   TIMEOUT_EXTEND_MIN_PNL_PCT,
   MAX_HOLD_MS,
   SELL_COMPUTE_UNIT_PRICE,
@@ -221,9 +223,13 @@ function printDetails(wallet: Keypair, quoteToken: Token, bot: Bot) {
   logger.info(`Stop loss grace: ${SL_GRACE_MS} ms`);
   logger.info(`Stop loss confirmations: ${SL_CONFIRMATIONS}`);
   logger.info(`Take profit 0 disables the hard target`);
-  logger.info(`Trailing stop activates at ${TRAILING_STOP_ACTIVATE_PCT}% and sells ${TRAILING_STOP_PCT} points off the peak`);
+  logger.info(
+    `Trailing stop activates at ${TRAILING_STOP_ACTIVATE_PCT}% and sells ${TRAILING_STOP_PCT} points off the peak, not below ${TRAIL_LOCK_MIN_PNL_PCT}%`,
+  );
   logger.info(`Timeout extends above ${TIMEOUT_EXTEND_MIN_PNL_PCT}% until ${MAX_HOLD_MS} ms`);
-  logger.info(`Entry confirm delay: ${ENTRY_CONFIRM_DELAY_MS} ms, max drop ${ENTRY_MAX_DROP_PCT}%`);
+  logger.info(
+    `Entry confirm delay: ${ENTRY_CONFIRM_DELAY_MS} ms, max drop ${ENTRY_MAX_DROP_PCT}%, max rise ${ENTRY_MAX_RISE_PCT}%`,
+  );
   logger.info(`Re-entry cooldown: ${REENTRY_COOLDOWN_MS} ms`);
   logger.info(`Sell compute unit price: ${SELL_COMPUTE_UNIT_PRICE}`);
   logger.info(`Min sell out fee multiple: ${MIN_SELL_OUT_FEE_MULTIPLE}`);
@@ -416,6 +422,7 @@ const runListener = async () => {
     maxSellFeesLamports: solLamports(MAX_POSITION_SELL_FEES_SOL),
     entryConfirmDelayMs: ENTRY_CONFIRM_DELAY_MS,
     entryMaxDropPct: ENTRY_MAX_DROP_PCT,
+    entryMaxRisePct: ENTRY_MAX_RISE_PCT,
     reentryCooldownMs: REENTRY_COOLDOWN_MS,
     sellUnitPrice: SELL_COMPUTE_UNIT_PRICE,
     repeatLogMs: REPEAT_LOG_MS,
@@ -455,6 +462,7 @@ const runListener = async () => {
       dryRun: DRY_RUN,
       trailingActivatePct: TRAILING_STOP_ACTIVATE_PCT,
       trailingStopPct: TRAILING_STOP_PCT,
+      trailLockMinPnlPct: TRAIL_LOCK_MIN_PNL_PCT,
       extendMinPnlPct: TIMEOUT_EXTEND_MIN_PNL_PCT,
       maxHoldMs: MAX_HOLD_MS,
     });

@@ -45,6 +45,10 @@ assert.strictEqual(
   'send',
 );
 assert.strictEqual(
+  exitShouldSend({ decision: 'trailing-stop', pending: 'timeout', nowMs: 1_000, nextSellAtMs: 16_000, stuck: false }),
+  'send',
+);
+assert.strictEqual(
   exitShouldSend({ decision: 'take-profit', pending: 'timeout', nowMs: 1_000, nextSellAtMs: 16_000, stuck: true }),
   'wait',
 );

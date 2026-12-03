@@ -59,7 +59,7 @@ import {
 } from './quotes';
 import { QualityConfig, checkTokenQuality } from './quality';
 import { DryRunBalances } from './dry-run-balance';
-import { formatTokenPrice, entryMomentumReason } from './entry-check';
+import { formatTokenPrice, entryMomentumReason, scaledTokenPrice } from './entry-check';
 import { ReentryBook } from './reentry';
 import { SellAccountCache } from './sell-accounts';
 import { SessionStats } from './session-stats';
@@ -101,6 +101,7 @@ export interface PumpTradeConfig {
   minSolReserveLamports: bigint;
   entryConfirmDelayMs: number;
   entryMaxDropPct: number;
+  entryMaxRisePct: number;
   reentryCooldownMs: number;
   sellUnitPrice: number;
 }
@@ -1271,20 +1272,21 @@ export class PumpTrader {
       if (!live) {
         return null;
       }
-      const protocol = this.saneBps((await this.loadPumpGlobal())?.feeBasisPoints ?? 0n, BONDING_CURVE_PROTOCOL_FEE_BPS);
-      const creator = this.saneBps(live.creatorFeeBps, BONDING_CURVE_CREATOR_FEE_BPS);
-      const valued = executablePumpBuyValue(
-        spend,
-        live.virtualTokenReserves,
-        live.virtualQuoteReserves,
-        live.realQuoteReserves,
-        protocol,
-        creator,
-      );
+      const virtualToken = live.virtualTokenReserves;
+      const virtualQuote = live.virtualQuoteReserves;
+      const real = live.realQuoteReserves;
+      const creatorFee = live.creatorFeeBps;
+      const global = await this.loadPumpGlobal();
+      const protocol = this.saneBps(global?.feeBasisPoints ?? 0n, BONDING_CURVE_PROTOCOL_FEE_BPS);
+      const creator = this.saneBps(creatorFee, BONDING_CURVE_CREATOR_FEE_BPS);
+      const valued = executablePumpBuyValue(spend, virtualToken, virtualQuote, real, protocol, creator);
       return {
         value: valued.sellLamports,
-        price: formatTokenPrice(live.virtualQuoteReserves, live.virtualTokenReserves),
-        real: live.realQuoteReserves,
+        price: formatTokenPrice(virtualQuote, virtualToken),
+        priceScaled: scaledTokenPrice(virtualQuote, virtualToken),
+        real,
+        virtualQuote,
+        virtualToken,
       };
     });
   }
@@ -1296,34 +1298,41 @@ export class PumpTrader {
     const feeBps =
       PUMPSWAP_LP_FEE_BPS + PUMPSWAP_PROTOCOL_FEE_BPS + higherFee(position.creatorFeeBps, PUMPSWAP_CREATOR_FEE_BPS);
     return this.confirmEntry(mint, seenAt, async () => {
-      const reserves = await this.poolReserves(
-        position.poolBaseTokenAccount,
-        position.poolQuoteTokenAccount,
-        position.virtualQuoteReserves,
-      );
+      const poolInfo = await this.connection.getAccountInfo(position.pool, this.connection.commitment);
+      const pool = poolInfo ? decodePumpSwapPool(poolInfo.data as Buffer) : null;
+      const virtualQuote = pool && pool.virtualQuoteReserves > 0n ? pool.virtualQuoteReserves : position.virtualQuoteReserves;
+      const reserves = await this.poolReserves(position.poolBaseTokenAccount, position.poolQuoteTokenAccount, virtualQuote);
       if (!reserves) {
         return null;
       }
+      const base = reserves.base;
+      const quote = reserves.quote;
       const real = position.tokenIsBase ? reserves.realQuote : reserves.realBase;
-      const valued = executablePumpSwapBuyValue(
-        spend,
-        reserves.base,
-        reserves.quote,
+      const valued = executablePumpSwapBuyValue(spend, base, quote, real, feeBps, position.tokenIsBase);
+      const priceQuote = position.tokenIsBase ? quote : base;
+      const priceToken = position.tokenIsBase ? base : quote;
+      return {
+        value: valued.sellLamports,
+        price: formatTokenPrice(priceQuote, priceToken),
+        priceScaled: scaledTokenPrice(priceQuote, priceToken),
         real,
-        feeBps,
-        position.tokenIsBase,
-      );
-      const price = position.tokenIsBase
-        ? formatTokenPrice(reserves.quote, reserves.base)
-        : formatTokenPrice(reserves.base, reserves.quote);
-      return { value: valued.sellLamports, price, real };
+        virtualQuote: quote,
+        virtualToken: base,
+      };
     });
   }
 
   private async confirmEntry(
     mint: string,
     seenAt: number,
-    read: () => Promise<{ value: bigint; price: string; real: bigint } | null>,
+    read: () => Promise<{
+      value: bigint;
+      price: string;
+      priceScaled: bigint;
+      real: bigint;
+      virtualQuote: bigint;
+      virtualToken: bigint;
+    } | null>,
   ): Promise<boolean> {
     const first = await read();
     if (!first) {
@@ -1347,10 +1356,15 @@ export class PumpTrader {
       decisionValue: decision.value,
       firstReal: first.real,
       decisionReal: decision.real,
+      firstPrice: first.priceScaled,
+      decisionPrice: decision.priceScaled,
       maxDropPct: this.config.entryMaxDropPct,
+      maxRisePct: this.config.entryMaxRisePct,
     });
-    const valueDrop = first.value > 0n ? (Number(decision.value - first.value) * 100) / Number(first.value) : 0;
-    const realDrop = first.real > 0n ? (Number(decision.real - first.real) * 100) / Number(first.real) : 0;
+    const valueChange = first.value > 0n ? (Number(decision.value - first.value) * 100) / Number(first.value) : 0;
+    const realChange = first.real > 0n ? (Number(decision.real - first.real) * 100) / Number(first.real) : 0;
+    const priceChange =
+      first.priceScaled > 0n ? (Number(decision.priceScaled - first.priceScaled) * 100) / Number(first.priceScaled) : 0;
     this.entrySnap.set(mint, { seenAt, firstPrice: first.price, decisionPrice: decision.price });
     logger.info(
       {
@@ -1359,8 +1373,15 @@ export class PumpTrader {
         decisionPrice: decision.price,
         firstValueLamports: first.value.toString(),
         decisionValueLamports: decision.value.toString(),
-        valueChangePct: valueDrop.toFixed(4),
-        realSolChangePct: realDrop.toFixed(4),
+        firstRealLamports: first.real.toString(),
+        decisionRealLamports: decision.real.toString(),
+        firstVirtualQuote: first.virtualQuote.toString(),
+        decisionVirtualQuote: decision.virtualQuote.toString(),
+        firstVirtualToken: first.virtualToken.toString(),
+        decisionVirtualToken: decision.virtualToken.toString(),
+        valueChangePct: valueChange.toFixed(4),
+        realSolChangePct: realChange.toFixed(4),
+        priceChangePct: priceChange.toFixed(4),
         msFromFirstSeen: Date.now() - seenAt,
       },
       reason ? `Skipping ${mint}: ${reason}` : 'Entry quote confirmed',

@@ -32,6 +32,7 @@ export interface MonitorConfig {
   dryRun: boolean;
   trailingActivatePct: number;
   trailingStopPct: number;
+  trailLockMinPnlPct: number;
   extendMinPnlPct: number;
   maxHoldMs: number;
 }
@@ -307,6 +308,7 @@ export class PositionMonitor {
         peakQuoteSol: row.peakQuote,
         trailingActivatePct: this.config.trailingActivatePct,
         trailingStopPct: this.config.trailingStopPct,
+        trailLockMinPnlPct: this.config.trailLockMinPnlPct,
         extendMinPnlPct: this.config.extendMinPnlPct,
         maxHoldMs: this.config.maxHoldMs,
       });
@@ -409,6 +411,8 @@ export class PositionMonitor {
         );
         row.exitAttempted = true;
         row.pendingExit = exitDecision;
+        // Trailing stops use the same send as every other exit: cached blockhash,
+        // cached sell accounts, and SELL_COMPUTE_UNIT_PRICE.
         closed = await this.sell(row, exitDecision, quote.real);
       } finally {
         this.exitLock.finish(row.id, closed);

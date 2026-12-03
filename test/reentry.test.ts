@@ -7,7 +7,7 @@ import { positionId, ReentryBook } from '../pump/reentry';
 import { SessionRejects } from '../pump/reject-cache';
 import { SellAccountCache } from '../pump/sell-accounts';
 import { SessionStats } from '../pump/session-stats';
-import { executablePumpBuyValue, quoteBondingCurveSell } from '../pump/quotes';
+import { executablePumpBuyValue, executablePumpSwapBuyValue, quoteBondingCurveSell } from '../pump/quotes';
 import { cappedSellQuote } from '../pump/sell-guard';
 import { isQuoteAssetMint, PUMP_PROGRAM_ID, SELL_V3 } from '../pump/constants';
 
@@ -67,6 +67,62 @@ const trailed = evaluateExit({
 });
 assert.strictEqual(trailed.decision, 'trailing-stop');
 assert.ok(rising.peakQuoteSol > entry.solIn);
+
+const peak37 = evaluateExit({
+  ...entry,
+  trailingStopPct: 6,
+  trailLockMinPnlPct: 5,
+  quoteSol: 27_400_000n,
+  nowMs: 10_000,
+});
+assert.strictEqual(peak37.decision, 'hold');
+const locked = evaluateExit({
+  ...entry,
+  trailingStopPct: 6,
+  trailLockMinPnlPct: 5,
+  quoteSol: 26_200_000n,
+  peakQuoteSol: peak37.peakQuoteSol,
+  nowMs: 20_000,
+});
+assert.strictEqual(locked.decision, 'trailing-stop');
+const aboveGap = evaluateExit({
+  ...entry,
+  trailingStopPct: 6,
+  trailLockMinPnlPct: 5,
+  quoteSol: 26_400_000n,
+  peakQuoteSol: peak37.peakQuoteSol,
+  nowMs: 20_000,
+});
+assert.strictEqual(aboveGap.decision, 'hold');
+const floored = evaluateExit({
+  ...entry,
+  trailingStopPct: 12,
+  trailLockMinPnlPct: 5,
+  quoteSol: 21_200_000n,
+  peakQuoteSol: 23_200_000n,
+  nowMs: 20_000,
+});
+assert.strictEqual(floored.decision, 'hold');
+const atFloor = evaluateExit({
+  ...entry,
+  trailingStopPct: 12,
+  trailLockMinPnlPct: 5,
+  quoteSol: 21_000_000n,
+  peakQuoteSol: 23_200_000n,
+  nowMs: 20_000,
+});
+assert.strictEqual(atFloor.decision, 'trailing-stop');
+const hardStop = evaluateExit({
+  ...entry,
+  confirmations: 1,
+  graceMs: 0,
+  trailingStopPct: 6,
+  trailLockMinPnlPct: 5,
+  quoteSol: 15_000_000n,
+  peakQuoteSol: 27_400_000n,
+  nowMs: 20_000,
+});
+assert.strictEqual(hardStop.decision, 'stop-loss');
 
 const hard = evaluateExit({ ...entry, takeProfitPercent: 0, quoteSol: 40_000_000n, nowMs: 4_000 });
 assert.notStrictEqual(hard.decision, 'take-profit');
@@ -134,26 +190,91 @@ assert.strictEqual(
   }),
   'executable sell value dropped 5.50%',
 );
+assert.strictEqual(
+  entryMomentumReason({
+    enabled: true,
+    firstValue: 19_000_000n,
+    decisionValue: 19_000_000n,
+    firstReal: 2_000_000_000n,
+    decisionReal: 2_480_000_000n,
+    firstPrice: 1_000_000n,
+    decisionPrice: 1_000_000n,
+    maxDropPct: 5,
+    maxRisePct: 15,
+  }),
+  'real SOL rose 24.00%',
+);
+assert.strictEqual(
+  entryMomentumReason({
+    enabled: true,
+    firstValue: 19_000_000n,
+    decisionValue: 19_000_000n,
+    firstReal: 2_000_000_000n,
+    decisionReal: 2_000_000_000n,
+    firstPrice: 1_000_000n,
+    decisionPrice: 1_380_000n,
+    maxDropPct: 5,
+    maxRisePct: 15,
+  }),
+  'price rose 38.00%',
+);
+assert.strictEqual(
+  entryMomentumReason({
+    enabled: true,
+    firstValue: 19_000_000n,
+    decisionValue: 22_800_000n,
+    firstReal: 2_000_000_000n,
+    decisionReal: 2_000_000_000n,
+    maxDropPct: 5,
+    maxRisePct: 15,
+  }),
+  'executable sell value rose 20.00%',
+);
+assert.strictEqual(
+  entryMomentumReason({
+    enabled: true,
+    firstValue: 19_000_000n,
+    decisionValue: 30_000_000n,
+    firstReal: 1_000_000_000n,
+    decisionReal: 1_380_000_000n,
+    firstPrice: 1_000_000n,
+    decisionPrice: 1_340_000n,
+    maxDropPct: 5,
+    maxRisePct: 0,
+  }),
+  null,
+);
 
 const spend = 20_000_000n;
 const virtualToken = 1_073_000_000_000_000n;
-const virtualQuote = 35_000_000_000n;
-const roundTrip = executablePumpBuyValue(spend, virtualToken, virtualQuote, 14_200_000n, 95n, 30n);
-const hair = (roundTrip.tokens * 98n) / 100n;
-const preBuy = cappedSellQuote(quoteBondingCurveSell(hair, virtualToken, virtualQuote, 95n, 30n), 14_200_000n);
-const pnl = (quote: bigint) => Number(((quote - spend) * 10_000n) / spend) / 100;
+const virtualQuote = 30_000_000_000n;
+const calm = executablePumpBuyValue(spend, virtualToken, virtualQuote, 2_000_000_000n, 95n, 30n);
+const added = 760_000_000n;
+const bought = (added * virtualToken) / (virtualQuote + added);
+const pumped = executablePumpBuyValue(spend, virtualToken - bought, virtualQuote + added, 2_760_000_000n, 95n, 30n);
+assert.notStrictEqual(calm.sellLamports, pumped.sellLamports);
+const thin = executablePumpBuyValue(spend, virtualToken, virtualQuote, 5_000_000n, 95n, 30n);
+assert.ok(thin.sellLamports < calm.sellLamports);
+const swapCalm = executablePumpSwapBuyValue(spend, 1_000_000_000_000n, 5_000_000_000n, 5_000_000_000n, 125n, true);
+const swapPumped = executablePumpSwapBuyValue(spend, 800_000_000_000n, 8_000_000_000n, 8_000_000_000n, 125n, true);
+assert.notStrictEqual(swapCalm.sellLamports, swapPumped.sellLamports);
+const hair = (calm.tokens * 98n) / 100n;
+const preBuy = cappedSellQuote(quoteBondingCurveSell(hair, virtualToken, 35_000_000_000n, 95n, 30n), 14_200_000n);
 assert.strictEqual(preBuy, 14_200_000n);
-assert.ok(Math.abs(pnl(preBuy) + 29) < 0.01, `pre-buy cap pnl ${pnl(preBuy)}`);
-assert.ok(pnl(roundTrip.sellLamports) > -6 && pnl(roundTrip.sellLamports) < -2, `post-buy pnl ${pnl(roundTrip.sellLamports)}`);
 
 const stats = new SessionStats();
 stats.skip('executable sell value dropped 4.63%');
 stats.skip('executable sell value dropped 6.20%');
 stats.skip('real SOL dropped 1.18%');
+stats.skip('real SOL rose 24.00%');
+stats.skip('real SOL rose 34.00%');
+stats.skip('price rose 38.00%');
 stats.skip('Skipping buy because one token at a time is on: pending entry confirm for mint');
 const summary = stats.summary();
 assert.match(summary, /2 executable value dropped/);
 assert.match(summary, /1 real SOL dropped/);
+assert.match(summary, /2 real SOL rose/);
+assert.match(summary, /1 price rose/);
 assert.match(summary, /1 one token at a time/);
 assert.strictEqual(summary.includes('4.63%'), false);
 assert.strictEqual(isQuoteAssetMint('So11111111111111111111111111111111111111112'), true);
