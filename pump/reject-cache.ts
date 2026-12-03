@@ -11,6 +11,11 @@ export function stickyRejectReason(message: string): string | null {
     text.includes('creator initial buy') ||
     text.includes('bundled launch') ||
     text.includes('creator has launched') ||
+    text.includes('creator rugged') ||
+    text.includes('creator dead') ||
+    text.includes('creator sold early') ||
+    text.includes('dev sold') ||
+    text.includes('sniper') ||
     text.includes('rugcheck') ||
     text.includes('stop-loss this session')
   ) {

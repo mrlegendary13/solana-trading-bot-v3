@@ -128,6 +128,40 @@ import {
   RECORD_MAX_RPS,
   RECORD_RPC_ENDPOINT,
   RECORD_RPC_WEBSOCKET_ENDPOINT,
+  MOMENTUM_WATCH_MS,
+  MOMENTUM_POLL_MS,
+  MOMENTUM_MAX_WATCHED,
+  MIN_COIN_AGE_MS,
+  MOMENTUM_MIN_PROGRESS,
+  MOMENTUM_MAX_PROGRESS,
+  MOMENTUM_REAL_SOL_RISE_PCT,
+  MOMENTUM_WINDOW_MS,
+  MOMENTUM_MIN_UNIQUE_BUYERS,
+  MOMENTUM_MIN_NEW_BUYERS,
+  MOMENTUM_MIN_BUY_SELL_RATIO,
+  BUNDLE_CHECK,
+  BUNDLE_SLOTS,
+  BUNDLE_MAX_WALLETS,
+  BUNDLE_MAX_SOL_SHARE_PCT,
+  DEV_HISTORY,
+  DEV_HISTORY_FILE,
+  DEV_MAX_RUGGED,
+  DEV_MAX_DEAD_FAST,
+  DEV_MAX_SOLD_EARLY,
+  DEV_RUGGED_DROP_PCT,
+  DEV_DEAD_DROP_PCT,
+  DEV_DEAD_WINDOW_MS,
+  DEV_SOLD_EARLY_MS,
+  DEV_SOLD_CHECK,
+  DEV_SOLD_PCT,
+  POOL_DRAIN_PCT,
+  POOL_DRAIN_OBSERVE_MS,
+  POOL_LP_CHECK,
+  RECORD_HOLDERS,
+  RECORD_HOLDER_MS,
+  RECORD_HOLDER_PER_SWEEP,
+  RECORD_CREATOR_HISTORY,
+  RECORD_BUNDLE_SLOTS,
 } from './helpers';
 import { version } from './package.json';
 import { WarpTransactionExecutor } from './transactions/warp-transaction-executor';
@@ -324,6 +358,13 @@ function printDetails(wallet: Keypair, quoteToken: Token, bot: Bot) {
     logger.info(`Max same-slot buys: ${botConfig.quality.maxSameSlotBuys}`);
     logger.info(`Min real SOL: ${botConfig.quality.minRealSol}`);
     logger.info(`RugCheck: ${botConfig.quality.rugcheck} max score ${botConfig.quality.rugcheckMaxScore}`);
+    logger.info(
+      `Momentum watch: ${MOMENTUM_WATCH_MS} ms, poll ${MOMENTUM_POLL_MS} ms, max ${MOMENTUM_MAX_WATCHED}, age ${MIN_COIN_AGE_MS} ms, progress ${MOMENTUM_MIN_PROGRESS}-${MOMENTUM_MAX_PROGRESS}, rise ${MOMENTUM_REAL_SOL_RISE_PCT}% / ${MOMENTUM_WINDOW_MS} ms, buyers ${MOMENTUM_MIN_UNIQUE_BUYERS} new ${MOMENTUM_MIN_NEW_BUYERS}, ratio ${MOMENTUM_MIN_BUY_SELL_RATIO}`,
+    );
+    logger.info(`Bundle check: ${BUNDLE_CHECK} slots ${BUNDLE_SLOTS} wallets ${BUNDLE_MAX_WALLETS} sol share ${BUNDLE_MAX_SOL_SHARE_PCT}%`);
+    logger.info(`Dev history: ${DEV_HISTORY} rugged ${DEV_MAX_RUGGED} dead ${DEV_MAX_DEAD_FAST} sold early ${DEV_MAX_SOLD_EARLY}`);
+    logger.info(`Dev sold check: ${DEV_SOLD_CHECK} at ${DEV_SOLD_PCT}%`);
+    logger.info(`Pool drain: ${POOL_DRAIN_PCT}% observe ${POOL_DRAIN_OBSERVE_MS} ms, LP check ${POOL_LP_CHECK}`);
   }
 
   logger.info(
@@ -364,6 +405,16 @@ const runListener = async () => {
       durationMs: RECORD_DURATION_MS,
       maxConcurrent: RECORD_MAX_CONCURRENT,
       maxSameSlotBuys: QUALITY_MAX_SAME_SLOT_BUYS,
+      bundleSlots: RECORD_BUNDLE_SLOTS,
+      holders: RECORD_HOLDERS,
+      holderMs: RECORD_HOLDER_MS,
+      holdersPerSweep: RECORD_HOLDER_PER_SWEEP,
+      creatorHistory: RECORD_CREATOR_HISTORY,
+      historyFile: DEV_HISTORY_FILE,
+      ruggedDropPct: DEV_RUGGED_DROP_PCT,
+      deadDropPct: DEV_DEAD_DROP_PCT,
+      deadWindowMs: DEV_DEAD_WINDOW_MS,
+      devSoldEarlyMs: DEV_SOLD_EARLY_MS,
       filters: {
         minCurveProgress: PUMP_MIN_CURVE_PROGRESS,
         maxCurveProgress: PUMP_MAX_CURVE_PROGRESS,
@@ -532,6 +583,43 @@ const runListener = async () => {
       unitPriceMicroLamports: SELL_COMPUTE_UNIT_PRICE,
     },
     repeatLogMs: REPEAT_LOG_MS,
+    momentum: {
+      watchMs: MOMENTUM_WATCH_MS,
+      pollMs: MOMENTUM_POLL_MS,
+      maxWatched: MOMENTUM_MAX_WATCHED,
+      minAgeMs: MIN_COIN_AGE_MS,
+      minProgress: MOMENTUM_MIN_PROGRESS,
+      maxProgress: MOMENTUM_MAX_PROGRESS,
+      risePct: MOMENTUM_REAL_SOL_RISE_PCT,
+      windowMs: MOMENTUM_WINDOW_MS,
+      minUniqueBuyers: MOMENTUM_MIN_UNIQUE_BUYERS,
+      minNewBuyers: MOMENTUM_MIN_NEW_BUYERS,
+      minBuySellRatio: MOMENTUM_MIN_BUY_SELL_RATIO,
+    },
+    bundle: {
+      enabled: BUNDLE_CHECK,
+      slots: BUNDLE_SLOTS,
+      maxWallets: BUNDLE_MAX_WALLETS,
+      maxSolSharePct: BUNDLE_MAX_SOL_SHARE_PCT,
+    },
+    dev: {
+      enabled: DEV_HISTORY,
+      file: DEV_HISTORY_FILE,
+      maxRugged: DEV_MAX_RUGGED,
+      maxDeadFast: DEV_MAX_DEAD_FAST,
+      maxSoldEarly: DEV_MAX_SOLD_EARLY,
+      ruggedDropPct: DEV_RUGGED_DROP_PCT,
+      deadDropPct: DEV_DEAD_DROP_PCT,
+      deadWindowMs: DEV_DEAD_WINDOW_MS,
+      devSoldEarlyMs: DEV_SOLD_EARLY_MS,
+      soldCheck: DEV_SOLD_CHECK,
+      soldPct: DEV_SOLD_PCT,
+    },
+    pool: {
+      drainPct: POOL_DRAIN_PCT,
+      observeMs: POOL_DRAIN_OBSERVE_MS,
+      lpCheck: POOL_LP_CHECK,
+    },
     staticGlobal:
       ENABLE_PUMPFUN || ENABLE_PUMPSWAP ? (await loadStaticPumpAccounts(connection, staticCache)).global : null,
   };
@@ -572,6 +660,8 @@ const runListener = async () => {
       extendMinPnlPct: TIMEOUT_EXTEND_MIN_PNL_PCT,
       maxHoldMs: MAX_HOLD_MS,
       reconcileIntervalMs: RECONCILE_INTERVAL_MS,
+      poolDrainPct: POOL_DRAIN_PCT,
+      poolLpCheck: POOL_LP_CHECK,
     });
   }
 

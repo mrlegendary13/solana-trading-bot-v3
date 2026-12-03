@@ -109,7 +109,16 @@ Replay the JSONL offline. PowerShell does not expand the glob, so the script doe
 npm run backtest -- records/*.jsonl
 ```
 
-The replay buys 0.02 SOL with 5% entry slippage and 0.0003 SOL of round-trip fees, caps a mayhem sell at the real SOL in the curve, and fills at the first sample at or after the signal plus `BACKTEST_LATENCY_MS` (default 3000). The grid is the current sniper baseline plus momentum rules (progress band, real-SOL rise, rising unique buyers, buy/sell ratio, minimum age) crossed with stop-loss 20/25/30, trailing activate/gap, take-profit, and max hold. Rules are ranked by net SOL on the later half of mints. The earlier half is reported beside them and is not used for the rank.
+The replay buys 0.02 SOL with 5% entry slippage and 0.0003 SOL of round-trip fees, caps a mayhem sell at the real SOL in the curve, and fills at the first sample at or after the signal plus `BACKTEST_LATENCY_MS` (default 3000). The grid is the current sniper baseline plus momentum rules (progress band, real-SOL rise, rising unique buyers, new buyers in the window, buy/sell ratio, minimum age, bundle size, creator history, holder concentration, and a PumpSwap buyer rule) crossed with stop-loss, trailing, take-profit, max hold, and a PumpSwap pool-drain exit. PumpSwap samples are scored when the file has them. Rules are ranked by net SOL on the later half of mints. The earlier half is reported beside them and is not used for the rank.
+
+`newbot.env` is a dry-run trading profile with the momentum watchlist on. `testanalysis.env` is a recorder profile with holder, bundle, and creator-history logging on. Neither file has a key or an RPC URL. Copy the lines you want into `.env`, or load a file in PowerShell and then start:
+
+```
+Get-Content .\testanalysis.env | Where-Object { $_ -notmatch '^\s*#' -and $_.Trim() -ne '' } | ForEach-Object { $k,$v = $_.Split('=',2); Set-Item -Path "env:$k" -Value $v }
+npm start
+```
+
+One command per line. A value set in the shell is kept, because `.env` does not override it. `MOMENTUM_WATCH_MS=0` leaves the one-shot buy. Mayhem, creator, and safety rejects still stick for the session.
 
 - `PRICE_CHECK_INTERVAL` — heartbeat, in milliseconds, for take-profit and stop-loss. `0` disables both.
 - `PRICE_CHECK_DURATION` — give up and sell after this many milliseconds.

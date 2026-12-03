@@ -35,6 +35,8 @@ export interface PumpSwapPoolAccount {
   isMayhemMode: boolean;
   virtualQuoteReserves: bigint;
   creatorFeeBps: bigint;
+  lpMint: PublicKey;
+  lpSupply: bigint;
 }
 
 export interface PumpAmmGlobalAccount {
@@ -128,6 +130,8 @@ export function decodePumpSwapPool(data: Buffer): PumpSwapPoolAccount | null {
     isMayhemMode: readBool(data, o + 235),
     virtualQuoteReserves: data.length >= o + 253 ? readI128(data, o + 237) : 0n,
     creatorFeeBps: readU64(data, o + 253),
+    lpMint: readPubkey(data, o + 99),
+    lpSupply: readU64(data, o + 195),
   };
 }
 

@@ -39,6 +39,10 @@ import { BuyerTracker, CreatorBlacklist } from './pump/tracking';
 import { PumpTrader } from './pump/trader';
 import { sellSlippageForAttempt } from './pump/quotes';
 import { PositionMonitor } from './pump/monitor';
+import { MomentumConfig, momentumEnabled } from './pump/momentum';
+import { BundleConfig } from './pump/bundle';
+import { DevHistoryConfig } from './pump/creator-history';
+import { PoolGuardConfig } from './pump/pool-guard';
 
 export interface BotConfig {
   wallet: Keypair;
@@ -94,6 +98,10 @@ export interface BotConfig {
   sellUnitPrice: number;
   repeatLogMs: number;
   jupiter?: JupiterConfig;
+  momentum?: MomentumConfig;
+  bundle?: BundleConfig;
+  dev?: DevHistoryConfig;
+  pool?: PoolGuardConfig;
 }
 
 export class Bot {
@@ -171,11 +179,21 @@ export class Bot {
         reentryCooldownMs: config.reentryCooldownMs,
         sellUnitPrice: config.sellUnitPrice,
         jupiter: config.jupiter,
+        momentum: config.momentum,
+        bundle: config.bundle,
+        dev: config.dev,
+        pool: config.pool,
       },
       this.positions,
       config.buyers,
       config.blacklist,
     );
+    if (momentumEnabled(config.momentum)) {
+      this.pumpTrader.startMomentumWatch({
+        canBuy: (mint) => this.slotLooksFree(mint),
+        buy: (event) => this.buyPump(event),
+      });
+    }
   }
 
   watchOpenPositions(config: {
@@ -198,6 +216,8 @@ export class Bot {
     extendMinPnlPct: number;
     maxHoldMs: number;
     reconcileIntervalMs: number;
+    poolDrainPct?: number;
+    poolLpCheck?: boolean;
   }) {
     this.positionMonitor = new PositionMonitor(this.connection, this.pumpTrader, this.config.wallet.publicKey, config);
     this.positionMonitor.setRaydiumSeller((mint, amount) => this.sellRaydiumHeld(mint, amount));
@@ -874,6 +894,17 @@ export class Bot {
     }
     logger.info({ mint }, `Skipping ${mint}: rejected earlier this session (${prior})`);
     return true;
+  }
+
+  private slotLooksFree(mint: string): boolean {
+    if (isQuoteAssetMint(mint)) {
+      return false;
+    }
+    if (!this.config.oneTokenAtATime) {
+      return true;
+    }
+    const openPositions = this.positionMonitor?.openCount() ?? 0;
+    return this.openPositionMint === null && this.pendingEntryMint === null && this.sellExecutionCount === 0 && openPositions === 0;
   }
 
   private slotFree(mint: string): boolean {

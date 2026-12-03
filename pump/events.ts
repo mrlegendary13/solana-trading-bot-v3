@@ -21,6 +21,15 @@ export interface PumpTradeEvent {
   mint: PublicKey;
   isBuy: boolean;
   user: PublicKey;
+  solAmount: bigint;
+  tokenAmount: bigint;
+}
+
+export interface PumpAmmTradeEvent {
+  pool: PublicKey;
+  user: PublicKey;
+  isBuy: boolean;
+  solAmount: bigint;
 }
 
 export interface CreatePoolEvent {
@@ -130,9 +139,39 @@ export function parseTradeEvent(data: Buffer): PumpTradeEvent | null {
     return null;
   }
   const mint = new PublicKey(data.subarray(8, 40));
+  const solAmount = data.readBigUInt64LE(40);
+  const tokenAmount = data.readBigUInt64LE(48);
   const isBuy = data[8 + 32 + 8 + 8] === 1;
   const user = new PublicKey(data.subarray(8 + 32 + 8 + 8 + 1, 8 + 32 + 8 + 8 + 1 + 32));
-  return { mint, isBuy, user };
+  return { mint, isBuy, user, solAmount, tokenAmount };
+}
+
+const BUY_EVENT = Buffer.from([103, 244, 82, 31, 44, 245, 119, 119]);
+const SELL_EVENT = Buffer.from([62, 47, 55, 10, 165, 3, 220, 42]);
+
+/**
+ * PumpSwap buy and sell events share the same prefix: 14 numeric fields, then pool, then user.
+ * solAmount is the user's quote in (buy) or quote out (sell).
+ */
+export function parsePumpAmmTrade(data: Buffer): PumpAmmTradeEvent | null {
+  if (data.length < 184) {
+    return null;
+  }
+  const head = data.subarray(0, 8);
+  const isBuy = head.equals(BUY_EVENT);
+  if (!isBuy && !head.equals(SELL_EVENT)) {
+    return null;
+  }
+  try {
+    return {
+      pool: new PublicKey(data.subarray(120, 152)),
+      user: new PublicKey(data.subarray(152, 184)),
+      isBuy,
+      solAmount: data.readBigUInt64LE(112),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function parseCreatePoolEvent(data: Buffer): CreatePoolEvent | null {

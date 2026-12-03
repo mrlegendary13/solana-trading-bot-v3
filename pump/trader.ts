@@ -66,6 +66,10 @@ import { SessionStats } from './session-stats';
 import { BlockhashCache } from '../helpers/blockhash-cache';
 import { bundleBuyThenSell, dryRunSellableTokens, pumpFundingInstructions, pumpSwapFundingInstructions } from './round-trip';
 import { SessionRejects } from './reject-cache';
+import { BundleConfig, bundleReject } from './bundle';
+import { CreatorHistory, DevHistoryConfig, classifyOutcomes, creatorReject, devSoldReason } from './creator-history';
+import { FlowPoint, MomentumConfig, isSoftSkip, momentumBlockers, momentumEnabled } from './momentum';
+import { PoolGuardConfig, poolGuardEnabled, poolGuardReason } from './pool-guard';
 import { cappedSellQuote, sellCoversCost, shouldAbandonPosition, transactionCostLamports } from './sell-guard';
 import { BuyerTracker, CreatorBlacklist } from './tracking';
 import { chooseSellRoute, executeJupiterSell, JupiterConfig, jupiterFallbackAfterFailure, jupiterQuote } from './jupiter';
@@ -106,6 +110,10 @@ export interface PumpTradeConfig {
   reentryCooldownMs: number;
   sellUnitPrice: number;
   jupiter?: JupiterConfig;
+  momentum?: MomentumConfig;
+  bundle?: BundleConfig;
+  dev?: DevHistoryConfig;
+  pool?: PoolGuardConfig;
 }
 
 interface BuiltTransaction {
@@ -131,6 +139,15 @@ export class PumpTrader {
   private readonly sellAccounts = new SellAccountCache();
   private readonly firstSeen = new Map<string, number>();
   private readonly entrySnap = new Map<string, { seenAt: number; firstPrice: string; decisionPrice: string }>();
+  private readonly hardReady = new Set<string>();
+  private readonly momentumRows = new Map<string, { event: PumpCreateEvent; startedAt: number; points: FlowPoint[]; armed: boolean; logged: boolean }>();
+  private readonly poolPeaks = new Map<string, { peak: bigint; sawLp: boolean }>();
+  private readonly creators: CreatorHistory;
+  private momentumTimer?: NodeJS.Timeout;
+  private momentumBusy = false;
+  private readonly momentumInflight = new Set<string>();
+  private momentumBuy?: (event: PumpCreateEvent) => Promise<void>;
+  private momentumCanBuy?: (mint: string) => boolean;
   private blockhashes?: BlockhashCache;
   readonly stats = new SessionStats();
 
@@ -141,7 +158,9 @@ export class PumpTrader {
     private readonly positions: PositionBook,
     private readonly buyers: BuyerTracker,
     private readonly blacklist: CreatorBlacklist,
-  ) {}
+  ) {
+    this.creators = new CreatorHistory(config.dev?.file || 'data/creator-history.json');
+  }
 
   async screenCreate(event: PumpCreateEvent): Promise<{
     event: PumpCreateEvent;
@@ -174,13 +193,13 @@ export class PumpTrader {
       return null;
     }
 
-    if (this.config.buyerWaitMs > 0 && this.config.filters.minUniqueBuyers > 0) {
+    if (!this.hardReady.has(mint) && this.config.buyerWaitMs > 0 && this.config.filters.minUniqueBuyers > 0) {
       const deadline = Date.now() + this.config.buyerWaitMs;
       while (this.buyers.count(mint) < this.config.filters.minUniqueBuyers && Date.now() < deadline) {
         await sleep(200);
       }
     }
-    if (this.config.quality.enabled && this.config.quality.waitMs > 0) {
+    if (!this.hardReady.has(mint) && this.config.quality.enabled && this.config.quality.waitMs > 0) {
       await sleep(this.config.quality.waitMs);
     }
 
@@ -206,12 +225,13 @@ export class PumpTrader {
     const creatorHoldPercent = curve.tokenTotalSupply > 0n ? Number((creatorTokens * 10_000n) / curve.tokenTotalSupply) / 100 : 0;
     this.buyers.noteDevBuy(mint, creatorHoldPercent);
 
+    const progressPercent = curveProgressPercent(initialReal, curve.realTokenReserves, curve.complete);
     const decision = evaluatePumpFilters(this.config.filters, {
       creator: event.creator,
       quoteMint: curve.quoteMint,
       mayhem: curve.isMayhemMode,
       complete: curve.complete,
-      progressPercent: curveProgressPercent(initialReal, curve.realTokenReserves, curve.complete),
+      progressPercent,
       marketCapLamports: marketCapLamports(curve.virtualQuoteReserves, curve.virtualTokenReserves, curve.tokenTotalSupply),
       devBuyLamports,
       creatorHoldPercent,
@@ -220,8 +240,13 @@ export class PumpTrader {
       blacklisted: this.blacklist.has(event.creator.toBase58()),
     });
     if (!decision.ok) {
-      this.rememberReject(mint, decision.message ?? 'filtered');
-      logger.info({ mint }, decision.message);
+      const message = decision.message ?? 'filtered';
+      if (this.deferSoft(event, message, progressPercent, curve.realQuoteReserves)) {
+        return null;
+      }
+      this.rememberReject(mint, message);
+      this.momentumRows.delete(mint);
+      logger.info({ mint }, message);
       return null;
     }
 
@@ -235,8 +260,23 @@ export class PumpTrader {
       mintData: mintInfo ? Buffer.from(mintInfo.data) : undefined,
     });
     if (qualityReason) {
+      if (this.deferSoft(event, qualityReason, progressPercent, curve.realQuoteReserves)) {
+        return null;
+      }
       this.rememberReject(mint, qualityReason);
+      this.momentumRows.delete(mint);
       logger.info({ mint }, `Skipping ${mint}: ${qualityReason}`);
+      return null;
+    }
+    this.hardReady.add(mint);
+    const blocked = this.hardCreatorBlock(mint, event.creator.toBase58(), creatorTokens, curve.realQuoteReserves);
+    if (blocked) {
+      this.rememberReject(mint, blocked);
+      this.momentumRows.delete(mint);
+      logger.info({ mint }, `Skipping ${mint}: ${blocked}`);
+      return null;
+    }
+    if (!this.momentumReady(event, progressPercent, curve.realQuoteReserves)) {
       return null;
     }
 
@@ -291,6 +331,7 @@ export class PumpTrader {
   }): Promise<{ tokensOut: bigint; solIn?: bigint; position: PumpPosition } | null> {
     const { event, tokenProgram, initialReal, protocolFeeBps, creatorFeeBps, expected, recipient } = screened;
     const mint = event.mint.toBase58();
+    this.momentumRows.delete(mint);
     const balance = BigInt(await this.connection.getBalance(this.config.wallet.publicKey));
     const needed = this.config.quoteLamports + 6_000_000n + this.config.minSolReserveLamports;
     if (balance < needed) {
@@ -463,6 +504,17 @@ export class PumpTrader {
       quote: tokenAccountAmount(quoteInfo?.data) + virtualQuote,
     };
     const realSolLamports = poolOrient.tokenIsBase ? reserves.quote - virtualQuote : reserves.base;
+    const poolReason = await this.observePoolGuard(
+      tokenMint.toBase58(),
+      event.pool,
+      pool.lpSupply,
+      poolOrient.tokenIsBase,
+      realSolLamports > 0n ? realSolLamports : 0n,
+    );
+    if (poolReason) {
+      logger.info({ mint: tokenMint.toBase58() }, `Skipping ${tokenMint.toBase58()}: ${poolReason}`);
+      return null;
+    }
     const devBuyPct = await this.peakCreatorHoldPercent(tokenMint, tokenProgram);
     const qualityReason = await checkTokenQuality(this.connection, tokenMint, this.config.quality, this.buyers, {
       creator: event.coinCreator.toBase58(),
@@ -1747,6 +1799,263 @@ export class PumpTrader {
       return false;
     }
     return true;
+  }
+
+  startMomentumWatch(hooks: { canBuy: (mint: string) => boolean; buy: (event: PumpCreateEvent) => Promise<void> }) {
+    if (!momentumEnabled(this.config.momentum) || this.momentumTimer) {
+      return;
+    }
+    this.momentumCanBuy = hooks.canBuy;
+    this.momentumBuy = hooks.buy;
+    const every = Math.max(500, this.config.momentum?.pollMs ?? 2_000);
+    this.momentumTimer = setInterval(() => {
+      void this.pollMomentum();
+    }, every);
+    this.momentumTimer.unref?.();
+  }
+
+  private deferSoft(event: PumpCreateEvent, message: string, progress: number, realSol: bigint): boolean {
+    if (!momentumEnabled(this.config.momentum) || !isSoftSkip(message)) {
+      return false;
+    }
+    const row = this.noteMomentum(event, progress, realSol);
+    if (row) {
+      this.parkMomentum(row, message);
+    }
+    return true;
+  }
+
+  private hardCreatorBlock(mint: string, creator: string, creatorTokens: bigint, realSol: bigint): string | null {
+    if (this.config.bundle?.enabled) {
+      const bundled = bundleReject(this.buyers.bundle(mint, this.config.bundle.slots), realSol, this.config.bundle);
+      if (bundled) {
+        return bundled;
+      }
+    }
+    if (this.config.dev) {
+      const history = creatorReject(this.creators.get(creator), this.config.dev);
+      if (history) {
+        return history;
+      }
+      const sold = devSoldReason(this.buyers.creatorSoldPct(mint, creatorTokens), this.config.dev);
+      if (sold) {
+        return sold;
+      }
+    }
+    return null;
+  }
+
+  private momentumReady(event: PumpCreateEvent, progress: number, realSol: bigint): boolean {
+    if (!momentumEnabled(this.config.momentum)) {
+      return true;
+    }
+    const row = this.noteMomentum(event, progress, realSol);
+    if (!row) {
+      return false;
+    }
+    if (row.armed || momentumBlockers(this.config.momentum!, row.startedAt, row.points).length === 0) {
+      return true;
+    }
+    this.parkMomentum(row, momentumBlockers(this.config.momentum!, row.startedAt, row.points).join('; '));
+    return false;
+  }
+
+  private noteMomentum(event: PumpCreateEvent, progress: number, realSol: bigint) {
+    const mint = event.mint.toBase58();
+    let row = this.momentumRows.get(mint);
+    if (!row) {
+      const cap = Math.max(1, this.config.momentum?.maxWatched ?? 1);
+      if (this.momentumRows.size >= cap) {
+        logger.info({ mint, watching: this.momentumRows.size }, `Skipping ${mint}: momentum watchlist is full`);
+        return null;
+      }
+      row = {
+        event,
+        startedAt: this.firstSeen.get(mint) ?? Date.now(),
+        points: [],
+        armed: false,
+        logged: false,
+      };
+      this.momentumRows.set(mint, row);
+    }
+    const stats = this.buyers.stats(mint);
+    row.points.push({
+      ts: Date.now(),
+      realSol,
+      progressPct: progress,
+      uniqueBuyers: stats.unique,
+      buys: stats.buys,
+      sells: stats.sells,
+    });
+    if (row.points.length > 80) {
+      row.points.splice(0, row.points.length - 80);
+    }
+    return row;
+  }
+
+  private parkMomentum(row: { event: PumpCreateEvent; armed: boolean; logged: boolean }, reason: string) {
+    row.armed = false;
+    if (row.logged) {
+      return;
+    }
+    row.logged = true;
+    logger.info(
+      { mint: row.event.mint.toBase58(), reason, watchMs: this.config.momentum?.watchMs },
+      `Skipping ${row.event.mint.toBase58()}: momentum watch (${reason})`,
+    );
+  }
+
+  private async pollMomentum() {
+    if (this.momentumBusy || !momentumEnabled(this.config.momentum)) {
+      return;
+    }
+    this.momentumBusy = true;
+    try {
+      const now = Date.now();
+      const config = this.config.momentum!;
+      for (const [mint, row] of [...this.momentumRows.entries()]) {
+        if (!this.momentumInflight.has(mint) && now - row.startedAt > config.watchMs) {
+          this.finishMomentum(mint, row);
+        }
+      }
+      const open = [...this.momentumRows.entries()].filter(([mint]) => !this.momentumInflight.has(mint)).slice(0, 16);
+      if (open.length === 0) {
+        return;
+      }
+      const infos = await this.connection.getMultipleAccountsInfo(
+        open.map(([, row]) => bondingCurvePda(row.event.mint)),
+        this.connection.commitment,
+      );
+      for (let i = 0; i < open.length; i += 1) {
+        const [mint, row] = open[i];
+        if (!this.momentumRows.has(mint)) {
+          continue;
+        }
+        const info = infos[i];
+        const curve = info ? decodeBondingCurve(Buffer.from(info.data)) : null;
+        if (!curve || curve.complete) {
+          if (curve?.complete) {
+            this.momentumRows.delete(mint);
+          }
+          continue;
+        }
+        const initial = row.event.realTokenReserves > 0n ? row.event.realTokenReserves : DEFAULT_INITIAL_REAL_TOKEN_RESERVES;
+        const progress = curveProgressPercent(initial, curve.realTokenReserves, curve.complete);
+        const noted = this.noteMomentum(row.event, progress, curve.realQuoteReserves);
+        if (!noted || momentumBlockers(config, noted.startedAt, noted.points).length > 0) {
+          continue;
+        }
+        if (this.positions.get(mint)) {
+          this.momentumRows.delete(mint);
+          continue;
+        }
+        if (this.momentumCanBuy && !this.momentumCanBuy(mint)) {
+          continue;
+        }
+        if (!this.momentumBuy) {
+          continue;
+        }
+        noted.armed = true;
+        this.momentumInflight.add(mint);
+        try {
+          await this.momentumBuy(row.event);
+        } finally {
+          this.momentumInflight.delete(mint);
+          noted.armed = false;
+        }
+        if (this.positions.get(mint)) {
+          this.momentumRows.delete(mint);
+        }
+      }
+    } catch (error) {
+      logger.warn({ error }, 'Momentum watch poll failed');
+    } finally {
+      this.momentumBusy = false;
+    }
+  }
+
+  private finishMomentum(
+    mint: string,
+    row: { event: PumpCreateEvent; startedAt: number; points: FlowPoint[] },
+  ) {
+    if (this.config.dev?.enabled) {
+      let peak = 0n;
+      for (const point of row.points) {
+        if (point.realSol > peak) {
+          peak = point.realSol;
+        }
+      }
+      const end = row.points.length > 0 ? row.points[row.points.length - 1].realSol : 0n;
+      this.creators.noteOutcomes(
+        row.event.creator.toBase58(),
+        classifyOutcomes({
+          peakSol: peak,
+          endSol: end,
+          ageMs: Date.now() - row.startedAt,
+          devSold: false,
+          devSoldAgeMs: null,
+          ruggedDropPct: this.config.dev.ruggedDropPct,
+          deadDropPct: this.config.dev.deadDropPct,
+          deadWindowMs: this.config.dev.deadWindowMs,
+          devSoldEarlyMs: this.config.dev.devSoldEarlyMs,
+        }),
+      );
+    }
+    this.momentumRows.delete(mint);
+    logger.info({ mint }, `Skipping ${mint}: momentum watch expired`);
+  }
+
+  private async observePoolGuard(
+    mint: string,
+    poolPk: PublicKey,
+    lpSupply: bigint,
+    tokenIsBase: boolean,
+    realSol: bigint,
+  ): Promise<string | null> {
+    if (!poolGuardEnabled(this.config.pool)) {
+      return null;
+    }
+    let sol = realSol;
+    let lp = lpSupply;
+    let missing = false;
+    if (this.config.pool!.observeMs > 0) {
+      await sleep(this.config.pool!.observeMs);
+      const info = await this.connection.getAccountInfo(poolPk, this.connection.commitment);
+      const fresh = info ? decodePumpSwapPool(Buffer.from(info.data)) : null;
+      if (!fresh) {
+        missing = true;
+      } else {
+        lp = fresh.lpSupply;
+        const [baseInfo, quoteInfo] = await this.connection.getMultipleAccountsInfo(
+          [fresh.poolBaseTokenAccount, fresh.poolQuoteTokenAccount],
+          this.connection.commitment,
+        );
+        const base = tokenAccountAmount(baseInfo?.data);
+        const quote = tokenAccountAmount(quoteInfo?.data);
+        sol = tokenIsBase ? quote : base;
+      }
+    }
+    return this.notePoolGuard(mint, sol, lp, missing);
+  }
+
+  private notePoolGuard(mint: string, sol: bigint, lp: bigint, missing: boolean): string | null {
+    const config = this.config.pool;
+    if (!poolGuardEnabled(config)) {
+      return null;
+    }
+    const prev = this.poolPeaks.get(mint);
+    const reason = poolGuardReason({
+      peakSol: prev?.peak ?? sol,
+      sol,
+      lpSupply: lp,
+      sawLp: prev?.sawLp ?? false,
+      poolMissing: missing,
+      drainPct: config.drainPct,
+      lpCheck: config.lpCheck,
+    });
+    const peak = !prev || sol > prev.peak ? sol : prev.peak;
+    this.poolPeaks.set(mint, { peak, sawLp: Boolean(prev?.sawLp) || lp > 0n });
+    return reason;
   }
 
   private saneBps(value: bigint, floor: bigint): bigint {

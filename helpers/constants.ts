@@ -230,11 +230,50 @@ export const JUPITER_API_BASE = envStr('JUPITER_API_BASE', 'https://lite-api.jup
 // Record candidates and curve samples. No buys and no sells. A private key is not used.
 export const RECORD_SAMPLE_MS = envNum('RECORD_SAMPLE_MS', 2_000);
 export const RECORD_DURATION_MS = envNum('RECORD_DURATION_MS', 300_000);
-export const RECORD_MAX_CONCURRENT = envNum('RECORD_MAX_CONCURRENT', 40);
+export const RECORD_MAX_CONCURRENT = envNum('RECORD_MAX_CONCURRENT', 80);
 // Hard cap for the recorder process. The trader keeps its own limiter.
 export const RECORD_MAX_RPS = envNum('RECORD_MAX_RPS', 8);
 export const RECORD_RPC_ENDPOINT = envStr('RECORD_RPC_ENDPOINT', '');
 export const RECORD_RPC_WEBSOCKET_ENDPOINT = envStr('RECORD_RPC_WEBSOCKET_ENDPOINT', '');
+// Keep watching a pump.fun coin that misses momentum rules. 0 leaves the one-shot decision.
+export const MOMENTUM_WATCH_MS = envNum('MOMENTUM_WATCH_MS', 0);
+export const MOMENTUM_POLL_MS = envNum('MOMENTUM_POLL_MS', 2_000);
+export const MOMENTUM_MAX_WATCHED = envNum('MOMENTUM_MAX_WATCHED', 40);
+export const MIN_COIN_AGE_MS = envNum('MIN_COIN_AGE_MS', 0);
+export const MOMENTUM_MIN_PROGRESS = envNum('MOMENTUM_MIN_PROGRESS', 0);
+export const MOMENTUM_MAX_PROGRESS = envNum('MOMENTUM_MAX_PROGRESS', 0);
+export const MOMENTUM_REAL_SOL_RISE_PCT = envNum('MOMENTUM_REAL_SOL_RISE_PCT', 0);
+export const MOMENTUM_WINDOW_MS = envNum('MOMENTUM_WINDOW_MS', 30_000);
+export const MOMENTUM_MIN_UNIQUE_BUYERS = envNum('MOMENTUM_MIN_UNIQUE_BUYERS', 0);
+export const MOMENTUM_MIN_NEW_BUYERS = envNum('MOMENTUM_MIN_NEW_BUYERS', 0);
+export const MOMENTUM_MIN_BUY_SELL_RATIO = envNum('MOMENTUM_MIN_BUY_SELL_RATIO', 0);
+// Wallets buying in the create slot and the next few slots. Off unless BUNDLE_CHECK=true.
+export const BUNDLE_CHECK = envBool('BUNDLE_CHECK', false);
+export const BUNDLE_SLOTS = envNum('BUNDLE_SLOTS', 1);
+export const BUNDLE_MAX_WALLETS = envNum('BUNDLE_MAX_WALLETS', 0);
+export const BUNDLE_MAX_SOL_SHARE_PCT = envNum('BUNDLE_MAX_SOL_SHARE_PCT', 0);
+// Creator outcomes learned from local history. Off unless DEV_HISTORY=true.
+export const DEV_HISTORY = envBool('DEV_HISTORY', false);
+export const DEV_HISTORY_FILE = envStr('DEV_HISTORY_FILE', 'data/creator-history.json');
+export const DEV_MAX_RUGGED = envNum('DEV_MAX_RUGGED', 0);
+export const DEV_MAX_DEAD_FAST = envNum('DEV_MAX_DEAD_FAST', 0);
+export const DEV_MAX_SOLD_EARLY = envNum('DEV_MAX_SOLD_EARLY', 0);
+export const DEV_RUGGED_DROP_PCT = envNum('DEV_RUGGED_DROP_PCT', 90);
+export const DEV_DEAD_DROP_PCT = envNum('DEV_DEAD_DROP_PCT', 70);
+export const DEV_DEAD_WINDOW_MS = envNum('DEV_DEAD_WINDOW_MS', 300_000);
+export const DEV_SOLD_EARLY_MS = envNum('DEV_SOLD_EARLY_MS', 120_000);
+export const DEV_SOLD_CHECK = envBool('DEV_SOLD_CHECK', false);
+export const DEV_SOLD_PCT = envNum('DEV_SOLD_PCT', 50);
+// PumpSwap pool SOL leaving the peak, or LP going to zero. Off unless a percent or the LP flag is set.
+export const POOL_DRAIN_PCT = envNum('POOL_DRAIN_PCT', 0);
+export const POOL_DRAIN_OBSERVE_MS = envNum('POOL_DRAIN_OBSERVE_MS', 0);
+export const POOL_LP_CHECK = envBool('POOL_LP_CHECK', false);
+// Extra recorder fields. Off so a recorder that does not ask still writes the same curve samples.
+export const RECORD_HOLDERS = envBool('RECORD_HOLDERS', false);
+export const RECORD_HOLDER_MS = envNum('RECORD_HOLDER_MS', 30_000);
+export const RECORD_HOLDER_PER_SWEEP = envNum('RECORD_HOLDER_PER_SWEEP', 2);
+export const RECORD_CREATOR_HISTORY = envBool('RECORD_CREATOR_HISTORY', false);
+export const RECORD_BUNDLE_SLOTS = envNum('RECORD_BUNDLE_SLOTS', 3);
 
 const KNOWN_SETTINGS = new Set([
   'PRIVATE_KEY',
@@ -357,6 +396,40 @@ const KNOWN_SETTINGS = new Set([
   'RECORD_MAX_RPS',
   'RECORD_RPC_ENDPOINT',
   'RECORD_RPC_WEBSOCKET_ENDPOINT',
+  'MOMENTUM_WATCH_MS',
+  'MOMENTUM_POLL_MS',
+  'MOMENTUM_MAX_WATCHED',
+  'MIN_COIN_AGE_MS',
+  'MOMENTUM_MIN_PROGRESS',
+  'MOMENTUM_MAX_PROGRESS',
+  'MOMENTUM_REAL_SOL_RISE_PCT',
+  'MOMENTUM_WINDOW_MS',
+  'MOMENTUM_MIN_UNIQUE_BUYERS',
+  'MOMENTUM_MIN_NEW_BUYERS',
+  'MOMENTUM_MIN_BUY_SELL_RATIO',
+  'BUNDLE_CHECK',
+  'BUNDLE_SLOTS',
+  'BUNDLE_MAX_WALLETS',
+  'BUNDLE_MAX_SOL_SHARE_PCT',
+  'DEV_HISTORY',
+  'DEV_HISTORY_FILE',
+  'DEV_MAX_RUGGED',
+  'DEV_MAX_DEAD_FAST',
+  'DEV_MAX_SOLD_EARLY',
+  'DEV_RUGGED_DROP_PCT',
+  'DEV_DEAD_DROP_PCT',
+  'DEV_DEAD_WINDOW_MS',
+  'DEV_SOLD_EARLY_MS',
+  'DEV_SOLD_CHECK',
+  'DEV_SOLD_PCT',
+  'POOL_DRAIN_PCT',
+  'POOL_DRAIN_OBSERVE_MS',
+  'POOL_LP_CHECK',
+  'RECORD_HOLDERS',
+  'RECORD_HOLDER_MS',
+  'RECORD_HOLDER_PER_SWEEP',
+  'RECORD_CREATOR_HISTORY',
+  'RECORD_BUNDLE_SLOTS',
 ]);
 
 function failSetting(message: string): never {
@@ -443,6 +516,33 @@ for (const [name, value] of [
   ['RECORD_SAMPLE_MS', RECORD_SAMPLE_MS],
   ['RECORD_DURATION_MS', RECORD_DURATION_MS],
   ['RECORD_MAX_CONCURRENT', RECORD_MAX_CONCURRENT],
+  ['MOMENTUM_WATCH_MS', MOMENTUM_WATCH_MS],
+  ['MOMENTUM_POLL_MS', MOMENTUM_POLL_MS],
+  ['MOMENTUM_MAX_WATCHED', MOMENTUM_MAX_WATCHED],
+  ['MIN_COIN_AGE_MS', MIN_COIN_AGE_MS],
+  ['MOMENTUM_MIN_PROGRESS', MOMENTUM_MIN_PROGRESS],
+  ['MOMENTUM_MAX_PROGRESS', MOMENTUM_MAX_PROGRESS],
+  ['MOMENTUM_REAL_SOL_RISE_PCT', MOMENTUM_REAL_SOL_RISE_PCT],
+  ['MOMENTUM_WINDOW_MS', MOMENTUM_WINDOW_MS],
+  ['MOMENTUM_MIN_UNIQUE_BUYERS', MOMENTUM_MIN_UNIQUE_BUYERS],
+  ['MOMENTUM_MIN_NEW_BUYERS', MOMENTUM_MIN_NEW_BUYERS],
+  ['MOMENTUM_MIN_BUY_SELL_RATIO', MOMENTUM_MIN_BUY_SELL_RATIO],
+  ['BUNDLE_SLOTS', BUNDLE_SLOTS],
+  ['BUNDLE_MAX_WALLETS', BUNDLE_MAX_WALLETS],
+  ['BUNDLE_MAX_SOL_SHARE_PCT', BUNDLE_MAX_SOL_SHARE_PCT],
+  ['DEV_MAX_RUGGED', DEV_MAX_RUGGED],
+  ['DEV_MAX_DEAD_FAST', DEV_MAX_DEAD_FAST],
+  ['DEV_MAX_SOLD_EARLY', DEV_MAX_SOLD_EARLY],
+  ['DEV_RUGGED_DROP_PCT', DEV_RUGGED_DROP_PCT],
+  ['DEV_DEAD_DROP_PCT', DEV_DEAD_DROP_PCT],
+  ['DEV_DEAD_WINDOW_MS', DEV_DEAD_WINDOW_MS],
+  ['DEV_SOLD_EARLY_MS', DEV_SOLD_EARLY_MS],
+  ['DEV_SOLD_PCT', DEV_SOLD_PCT],
+  ['POOL_DRAIN_PCT', POOL_DRAIN_PCT],
+  ['POOL_DRAIN_OBSERVE_MS', POOL_DRAIN_OBSERVE_MS],
+  ['RECORD_HOLDER_MS', RECORD_HOLDER_MS],
+  ['RECORD_HOLDER_PER_SWEEP', RECORD_HOLDER_PER_SWEEP],
+  ['RECORD_BUNDLE_SLOTS', RECORD_BUNDLE_SLOTS],
 ] as const) {
   if (!Number.isFinite(value) || value < 0) {
     failSetting(`${name} must be a number that is zero or greater`);

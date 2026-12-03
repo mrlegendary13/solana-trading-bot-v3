@@ -1,11 +1,14 @@
 import { AccountInfo, Connection, PublicKey } from '@solana/web3.js';
+import { getAssociatedTokenAddressSync } from '@solana/spl-token';
 import { logger } from '../helpers/logger';
+import { classifyOutcomes, CreatorHistory } from './creator-history';
+import { holderPercents } from './quality';
 import { isSolQuoteMint, orientSolPair } from './constants';
 import { CreatePoolEvent, PumpCreateEvent } from './events';
 import { PumpFilterConfig } from './filters';
 import { decodeBondingCurve, decodePumpSwapPool } from './layout';
 import { bondingCurvePda } from './pda';
-import { buildSample, dueForSample, RecordWriter, recordRejectReason, SightRecord } from './record-format';
+import { buildSample, dueForSample, RecordWriter, recordRejectReason, SampleRecord, SightRecord } from './record-format';
 import { curveProgressPercent, marketCapLamports } from './quotes';
 import { tokenAccountAmount } from './static-accounts';
 import { BuyerTracker } from './tracking';
@@ -17,6 +20,16 @@ export interface RecorderConfig {
   maxConcurrent: number;
   filters: PumpFilterConfig;
   maxSameSlotBuys: number;
+  bundleSlots: number;
+  holders: boolean;
+  holderMs: number;
+  holdersPerSweep: number;
+  creatorHistory: boolean;
+  historyFile: string;
+  ruggedDropPct: number;
+  deadDropPct: number;
+  deadWindowMs: number;
+  devSoldEarlyMs: number;
 }
 
 interface Tracked {
@@ -38,6 +51,16 @@ interface Tracked {
   migrated: boolean;
   subs: number[];
   haveReserves: boolean;
+  top1Pct?: number;
+  top10Pct?: number;
+  creatorHoldPct?: number;
+  devSold: boolean;
+  devSoldAt: number | null;
+  peakCreator: bigint;
+  peakReal: bigint;
+  nextHolderAt: number;
+  poolBase?: string;
+  poolQuote?: string;
 }
 
 /**
@@ -56,6 +79,7 @@ export class MintRecorder {
   private windowRpc = 0;
   private windowStarted = Date.now();
   private stopped = false;
+  private readonly history: CreatorHistory | null;
 
   constructor(
     private readonly connection: Connection,
@@ -63,6 +87,7 @@ export class MintRecorder {
     private readonly config: RecorderConfig,
   ) {
     this.writer = new RecordWriter(config.dir);
+    this.history = config.creatorHistory ? new CreatorHistory(config.historyFile) : null;
   }
 
   start() {
@@ -170,8 +195,14 @@ export class MintRecorder {
       migrated: curve.complete,
       subs: [],
       haveReserves: true,
+      devSold: false,
+      devSoldAt: null,
+      peakCreator: 0n,
+      peakReal: realSol,
+      nextHolderAt: 0,
     };
     this.tracked.set(mint, row);
+    this.history?.noteLaunch(row.creator);
     this.sample(row, Date.now());
     const sub = this.connection.onAccountChange(curvePk, (account) => {
       this.applyCurve(mint, account);
@@ -242,8 +273,17 @@ export class MintRecorder {
       migrated: true,
       subs: [],
       haveReserves: true,
+      devSold: false,
+      devSoldAt: null,
+      peakCreator: 0n,
+      peakReal: tokenIsBase ? quoteAmount : baseAmount,
+      nextHolderAt: 0,
+      poolBase: pool.poolBaseTokenAccount.toBase58(),
+      poolQuote: pool.poolQuoteTokenAccount.toBase58(),
     };
     this.tracked.set(mint, row);
+    this.history?.noteLaunch(row.creator);
+    this.buyers.notePool(event.pool.toBase58(), mint);
     this.sample(row, Date.now());
     const onVault = (which: 'base' | 'quote') => (account: AccountInfo<Buffer>) => {
       const amount = tokenAccountAmount(account.data);
@@ -287,6 +327,9 @@ export class MintRecorder {
     row.migrated = curve.complete;
     row.haveReserves = true;
     row.lastNotifyAt = Date.now();
+    if (row.realSol > row.peakReal) {
+      row.peakReal = row.realSol;
+    }
     if (curve.tokenTotalSupply > 0n) {
       row.supply = curve.tokenTotalSupply;
     }
@@ -315,6 +358,7 @@ export class MintRecorder {
         this.applyCurve(row.mint.toBase58(), info);
       }
     }
+    await this.holdersOnce(now);
     const after = Date.now();
     for (const row of this.tracked.values()) {
       if (dueForSample(row.lastSampleAt, after, this.config.sampleMs) && row.haveReserves) {
@@ -341,7 +385,11 @@ export class MintRecorder {
       uniqueBuyers: stats.unique,
       complete: row.complete,
       migrated: row.migrated,
+      extra: this.sampleExtra(row),
     });
+    if (row.realSol > row.peakReal) {
+      row.peakReal = row.realSol;
+    }
     this.writer.append(record);
     row.lastSampleAt = now;
     row.lastRealSol = row.realSol;
@@ -353,7 +401,91 @@ export class MintRecorder {
     this.mintsRecorded += 1;
   }
 
+  private sampleExtra(row: Tracked): Partial<SampleRecord> {
+    const mint = row.mint.toBase58();
+    const bundle = this.buyers.bundle(mint, Math.max(1, this.config.bundleSlots));
+    const history = this.history?.get(row.creator);
+    return {
+      top1Pct: row.top1Pct,
+      top10Pct: row.top10Pct,
+      creatorHoldPct: row.creatorHoldPct,
+      devSold: row.devSold,
+      bundleWallets: bundle.wallets,
+      bundleSolLamports: bundle.sol.toString(),
+      creatorRugged: history?.rugged ?? 0,
+      creatorDeadFast: history?.deadFast ?? 0,
+      creatorDevSoldEarly: history?.devSoldEarly ?? 0,
+    };
+  }
+
+  private async holdersOnce(now: number) {
+    if (!this.config.holders) {
+      return;
+    }
+    const due = [...this.tracked.values()].filter((row) => now >= row.nextHolderAt).slice(0, Math.max(1, this.config.holdersPerSweep));
+    for (const row of due) {
+      row.nextHolderAt = now + Math.max(5_000, this.config.holderMs);
+      try {
+        const mintInfo = await this.readAccount(row.mint);
+        if (!mintInfo) {
+          continue;
+        }
+        const program = mintInfo.owner;
+        const data = mintInfo.data as Buffer;
+        const supply = row.supply > 0n ? row.supply : data.length >= 44 ? data.readBigUInt64LE(36) : 0n;
+        const largest = await this.connection.getTokenLargestAccounts(row.mint, this.connection.commitment);
+        this.rpcReads += 1;
+        this.windowRpc += 1;
+        const curveAta = getAssociatedTokenAddressSync(row.mint, bondingCurvePda(row.mint), true, program);
+        const exclude = new Set<string>([curveAta.toBase58()]);
+        if (row.poolBase) {
+          exclude.add(row.poolBase);
+        }
+        if (row.poolQuote) {
+          exclude.add(row.poolQuote);
+        }
+        const pct = holderPercents(
+          largest.value.map((account) => ({ address: account.address.toBase58(), amount: BigInt(account.amount) })),
+          supply,
+          exclude,
+        );
+        row.top1Pct = pct.top;
+        row.top10Pct = pct.top10;
+        const creatorAta = getAssociatedTokenAddressSync(row.mint, new PublicKey(row.creator), true, program);
+        const creatorInfo = await this.readAccount(creatorAta);
+        const amount = tokenAccountAmount(creatorInfo?.data);
+        if (amount > row.peakCreator) {
+          row.peakCreator = amount;
+        }
+        row.creatorHoldPct = supply > 0n ? Number((amount * 10_000n) / supply) / 100 : 0;
+        const sold = row.peakCreator > 0n && amount * 2n <= row.peakCreator;
+        if (sold && !row.devSold) {
+          row.devSold = true;
+          row.devSoldAt = Date.now();
+        }
+      } catch {
+        // The next sweep tries again. The curve sample still writes.
+      }
+    }
+  }
+
   private drop(mint: string, row: Tracked) {
+    if (this.history) {
+      this.history.noteOutcomes(
+        row.creator,
+        classifyOutcomes({
+          peakSol: row.peakReal,
+          endSol: row.realSol,
+          ageMs: Date.now() - row.seenAt,
+          devSold: row.devSold,
+          devSoldAgeMs: row.devSoldAt === null ? null : row.devSoldAt - row.seenAt,
+          ruggedDropPct: this.config.ruggedDropPct,
+          deadDropPct: this.config.deadDropPct,
+          deadWindowMs: this.config.deadWindowMs,
+          devSoldEarlyMs: this.config.devSoldEarlyMs,
+        }),
+      );
+    }
     this.dropSubs(row);
     this.tracked.delete(mint);
   }

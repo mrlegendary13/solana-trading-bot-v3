@@ -16,6 +16,7 @@ import { ExitLock } from './exit-lock';
 import { fillFromTransaction } from './fill';
 import { positionId } from './reentry';
 import { BONDING_CURVE_CREATOR_FEE_BPS, BONDING_CURVE_PROTOCOL_FEE_BPS, isSolQuoteMint, PUMPSWAP_CREATOR_FEE_BPS, PUMPSWAP_LP_FEE_BPS, PUMPSWAP_PROTOCOL_FEE_BPS } from './constants';
+import { poolGuardReason } from './pool-guard';
 
 export interface MonitorConfig {
   takeProfitPercent: number;
@@ -37,6 +38,8 @@ export interface MonitorConfig {
   extendMinPnlPct: number;
   maxHoldMs: number;
   reconcileIntervalMs: number;
+  poolDrainPct?: number;
+  poolLpCheck?: boolean;
 }
 
 interface Watched {
@@ -68,6 +71,8 @@ interface Watched {
   extended: boolean;
   exitAttempted: boolean;
   dropped: boolean;
+  peakPoolSol: bigint;
+  sawLp: boolean;
 }
 
 const FILE = path.join(process.cwd(), 'data', 'positions.json');
@@ -166,6 +171,8 @@ export class PositionMonitor {
       extended: false,
       exitAttempted: false,
       dropped: false,
+      peakPoolSol: 0n,
+      sawLp: false,
     };
     this.watched.set(input.mint.toBase58(), row);
     this.persist();
@@ -246,6 +253,8 @@ export class PositionMonitor {
       extended: false,
       exitAttempted: false,
       dropped: false,
+      peakPoolSol: 0n,
+      sawLp: false,
     };
     if (pool && (!curve || curve.complete)) {
       row.swap = swapFromPool(mint, poolPk, pool, tokenProgram);
@@ -361,7 +370,7 @@ export class PositionMonitor {
         return;
       }
       row.quoting = true;
-      let quote: { sol: bigint; real: bigint } | null;
+      let quote: { sol: bigint; real: bigint; lpSupply?: bigint; poolMissing?: boolean } | null;
       try {
         quote = await withRpcPriority(() => this.quote(row));
       } finally {
@@ -416,7 +425,8 @@ export class PositionMonitor {
         row.extended = true;
       }
       const deadline = row.extended ? this.config.maxHoldMs : this.config.priceCheckDurationMs;
-      let exitDecision = decision.decision;
+      const forced = this.forcedPoolExit(row, quote);
+      let exitDecision = forced ?? decision.decision;
       if (!row.exitAttempted && deadline > 0 && now - row.openedAtMs > deadline + 30_000) {
         exitDecision = 'watchdog';
         logger.error(
@@ -505,9 +515,13 @@ export class PositionMonitor {
               ? 'Stop loss triggered. Sending the sell.'
               : exitDecision === 'trailing-stop'
                 ? 'Trailing stop triggered. Sending the sell.'
-                : exitDecision === 'watchdog'
-                  ? 'Watchdog triggered. Sending the sell.'
-                  : 'Price check timed out. Sending the sell.',
+                : exitDecision === 'pool-drain'
+                  ? 'Pool drain triggered. Sending the sell.'
+                  : exitDecision === 'pool-lp-removed'
+                    ? 'LP removed. Sending the sell.'
+                    : exitDecision === 'watchdog'
+                      ? 'Watchdog triggered. Sending the sell.'
+                      : 'Price check timed out. Sending the sell.',
         );
         row.exitAttempted = true;
         row.pendingExit = exitDecision;
@@ -538,7 +552,44 @@ export class PositionMonitor {
     this.repeat(row, 'No fresh price quote for more than 3s', { gapMs: now - row.lastQuoteAtMs }, 'error');
   }
 
-  private async quote(row: Watched): Promise<{ sol: bigint; real: bigint } | null> {
+  private forcedPoolExit(
+    row: Watched,
+    quote: { sol: bigint; real: bigint; lpSupply?: bigint; poolMissing?: boolean },
+  ): ExitDecision | null {
+    const drainPct = this.config.poolDrainPct ?? 0;
+    const lpCheck = this.config.poolLpCheck ?? false;
+    if (!row.swap && quote.lpSupply === undefined && !quote.poolMissing) {
+      return null;
+    }
+    if (quote.poolMissing && lpCheck) {
+      return 'pool-lp-removed';
+    }
+    const peak = row.peakPoolSol > 0n ? row.peakPoolSol : quote.real;
+    const reason = poolGuardReason({
+      peakSol: peak,
+      sol: quote.real,
+      lpSupply: quote.lpSupply ?? null,
+      sawLp: row.sawLp,
+      poolMissing: false,
+      drainPct,
+      lpCheck,
+    });
+    if (quote.real > row.peakPoolSol) {
+      row.peakPoolSol = quote.real;
+    }
+    if ((quote.lpSupply ?? 0n) > 0n) {
+      row.sawLp = true;
+    }
+    if (reason === 'LP was removed') {
+      return 'pool-lp-removed';
+    }
+    if (reason) {
+      return 'pool-drain';
+    }
+    return null;
+  }
+
+  private async quote(row: Watched): Promise<{ sol: bigint; real: bigint; lpSupply?: bigint; poolMissing?: boolean } | null> {
     if (row.raydium) {
       const [base, quote] = await Promise.all([
         this.connection.getTokenAccountBalance(row.raydium.baseVault, this.connection.commitment),
@@ -571,6 +622,9 @@ export class PositionMonitor {
     const poolPk = row.swap?.pool ?? canonicalPumpPoolPda(row.mint);
     const poolInfo = await this.connection.getAccountInfo(poolPk);
     const pool = poolInfo ? decodePumpSwapPool(poolInfo.data as Buffer) : null;
+    if (!poolInfo && row.swap && this.config.poolLpCheck) {
+      return { sol: 0n, real: 0n, poolMissing: true };
+    }
     if (!pool || (!isSolQuoteMint(pool.baseMint) && !isSolQuoteMint(pool.quoteMint))) {
       if (curve?.complete) {
         this.repeat(row, 'Bonding curve graduated and the PumpSwap pool is not available yet.', {});
@@ -609,7 +663,7 @@ export class PositionMonitor {
     const virtual = tokenIsBase
       ? quotePumpSwapSell(row.tokens, baseReserve, quoteReserve, fee)
       : quotePumpSwapBuy(row.tokens, baseReserve, quoteReserve, fee);
-    return { sol: cappedSellQuote(virtual, real), real };
+    return { sol: cappedSellQuote(virtual, real), real, lpSupply: pool.lpSupply };
   }
 
   private async sell(row: Watched, reason: ExitDecision, realLamports: bigint): Promise<boolean> {
@@ -847,7 +901,16 @@ function swapFromPool(mint: PublicKey, poolPk: PublicKey, pool: ReturnType<typeo
   };
 }
 
-const FILLED_EXITS = new Set(['take-profit', 'stop-loss', 'trailing-stop', 'timeout', 'max-hold', 'watchdog']);
+const FILLED_EXITS = new Set([
+  'take-profit',
+  'stop-loss',
+  'trailing-stop',
+  'timeout',
+  'max-hold',
+  'watchdog',
+  'pool-drain',
+  'pool-lp-removed',
+]);
 
 /** A filled exit books proceeds. Abandoned, unsimulatable, and empty balances do not. */
 export function positionCloseRecord(reason: string): { message: string; fills: boolean } {

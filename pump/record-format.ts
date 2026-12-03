@@ -16,6 +16,13 @@ export interface SightRecord {
   initialBuyLamports: string;
   bundled: boolean;
   supply: string;
+  bundleWallets?: number;
+  bundleSolLamports?: string;
+  creatorHoldPct?: number;
+  devSold?: boolean;
+  creatorRugged?: number;
+  creatorDeadFast?: number;
+  creatorDevSoldEarly?: number;
 }
 
 export interface SampleRecord {
@@ -36,6 +43,15 @@ export interface SampleRecord {
   netSolFlow: string;
   complete: boolean;
   migrated: boolean;
+  top1Pct?: number;
+  top10Pct?: number;
+  creatorHoldPct?: number;
+  devSold?: boolean;
+  bundleWallets?: number;
+  bundleSolLamports?: string;
+  creatorRugged?: number;
+  creatorDeadFast?: number;
+  creatorDevSoldEarly?: number;
 }
 
 export type RecordLine = SightRecord | SampleRecord;
@@ -81,9 +97,9 @@ export function buildSample(input: {
   uniqueBuyers: number;
   complete: boolean;
   migrated: boolean;
+  extra?: Partial<SampleRecord>;
 }): SampleRecord {
   return {
-    kind: 'sample',
     ts: input.ts,
     mint: input.mint,
     venue: input.venue,
@@ -100,6 +116,8 @@ export function buildSample(input: {
     netSolFlow: netSolSince(input.previousRealSol, input.realSol).toString(),
     complete: input.complete,
     migrated: input.migrated,
+    ...input.extra,
+    kind: 'sample',
   };
 }
 

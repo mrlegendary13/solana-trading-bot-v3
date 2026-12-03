@@ -5,7 +5,9 @@ export type ExitDecision =
   | 'timeout'
   | 'trailing-stop'
   | 'max-hold'
-  | 'watchdog';
+  | 'watchdog'
+  | 'pool-drain'
+  | 'pool-lp-removed';
 
 export interface ExitState {
   solIn: bigint;
@@ -131,7 +133,9 @@ export function exitShouldSend(input: {
     (input.decision === 'take-profit' ||
       input.decision === 'stop-loss' ||
       input.decision === 'trailing-stop' ||
-      input.decision === 'max-hold');
+      input.decision === 'max-hold' ||
+      input.decision === 'pool-drain' ||
+      input.decision === 'pool-lp-removed');
   if (input.nextSellAtMs > input.nowMs && !preemptsTimeout) {
     return 'wait';
   }
