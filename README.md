@@ -78,6 +78,30 @@ Raydium pool-size, burn, and socials filters do not run on pump venues. Mint ren
 - `AUTO_SELL_DELAY` — milliseconds before the sell path starts.
 - `MIN_RECOVERED_VALUE_SOL` — do not watch a wallet token bag worth less than this. Default `0.003`.
 - `RECONCILE_INTERVAL_MS` — how often to adopt an untracked bag and put it under take-profit, stop-loss, and the trailing stop. Default `120000`. `0` checks only at startup. A bag uses the SOL from its buy transaction when that transaction can be read, and otherwise the current sell value.
+- `RECORD_MODE` — watch pump.fun and PumpSwap creates and write samples, but never buy or sell. A private key is not read. `ONE_TOKEN_AT_A_TIME` does not apply.
+- `RECORD_SAMPLE_MS` / `RECORD_DURATION_MS` / `RECORD_MAX_CONCURRENT` — sample each new mint, including filtered ones, every 2 seconds for 5 minutes, at most 40 at once. Files are `records/YYYY-MM-DD.jsonl` (UTC date), appended and fsynced per line.
+
+### Recording and backtest
+
+Recording uses the existing RPC limiter. Account notifications supply reserves, so a healthy websocket stays near one read per new mint. If every tracked curve goes quiet, at most 8 curves are polled each sample interval, which is about 4 reads per second. The worst case of polling all 40 every 2 seconds would be 20 reads per second, still under the Helius Developer cap of 50. A summary line every 10 minutes reports mints, samples, and the measured read rate.
+
+PowerShell, from the repo directory, with `RPC_ENDPOINT` and `RPC_WEBSOCKET_ENDPOINT` set and no private key:
+
+```
+$env:RECORD_MODE="true"
+npm start
+```
+
+Stop with Ctrl+C. The file handle is closed on the way out.
+
+Replay the JSONL offline. PowerShell does not expand the glob, so the script does:
+
+```
+npm run backtest -- records/*.jsonl
+```
+
+The replay buys 0.02 SOL with 5% entry slippage and 0.0003 SOL of round-trip fees, caps a mayhem sell at the real SOL in the curve, and fills at the first sample at or after the signal plus `BACKTEST_LATENCY_MS` (default 3000). The grid is the current sniper baseline plus momentum rules (progress band, real-SOL rise, rising unique buyers, buy/sell ratio, minimum age) crossed with stop-loss 20/25/30, trailing activate/gap, take-profit, and max hold. Rules are ranked by net SOL on the later half of mints. The earlier half is reported beside them and is not used for the rank.
+
 - `PRICE_CHECK_INTERVAL` — heartbeat, in milliseconds, for take-profit and stop-loss. `0` disables both.
 - `PRICE_CHECK_DURATION` — give up and sell after this many milliseconds.
 - `PRICE_CHECK_WEBSOCKET` — also reprice when the Raydium quote vault, bonding curve, or PumpSwap quote vault changes. Polling still runs if the socket dies.

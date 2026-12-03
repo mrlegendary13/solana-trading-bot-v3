@@ -52,8 +52,11 @@ const envStr = (name: string, fallback: string) => {
   return value.trim();
 };
 
-// Wallet
-export const PRIVATE_KEY = retrieveEnvVariable('PRIVATE_KEY', logger);
+// Wallet. Record mode never signs, so a key is not required.
+export const RECORD_MODE = envBool('RECORD_MODE', false);
+export const PRIVATE_KEY = RECORD_MODE && !(process.env.PRIVATE_KEY || '').trim()
+  ? ''
+  : retrieveEnvVariable('PRIVATE_KEY', logger);
 
 // Connection
 export const NETWORK = 'mainnet-beta';
@@ -207,6 +210,10 @@ export const TIMEOUT_EXTEND_MIN_PNL_PCT = envNum('TIMEOUT_EXTEND_MIN_PNL_PCT', 1
 export const MAX_HOLD_MS = envNum('MAX_HOLD_MS', 600_000);
 // Priority fee for sells. Empty uses twice COMPUTE_UNIT_PRICE.
 export const SELL_COMPUTE_UNIT_PRICE = envNum('SELL_COMPUTE_UNIT_PRICE', COMPUTE_UNIT_PRICE * 2);
+// Record candidates and curve samples. No buys and no sells. A private key is not used.
+export const RECORD_SAMPLE_MS = envNum('RECORD_SAMPLE_MS', 2_000);
+export const RECORD_DURATION_MS = envNum('RECORD_DURATION_MS', 300_000);
+export const RECORD_MAX_CONCURRENT = envNum('RECORD_MAX_CONCURRENT', 40);
 
 const KNOWN_SETTINGS = new Set([
   'PRIVATE_KEY',
@@ -315,6 +322,10 @@ const KNOWN_SETTINGS = new Set([
   'TIMEOUT_EXTEND_MIN_PNL_PCT',
   'MAX_HOLD_MS',
   'SELL_COMPUTE_UNIT_PRICE',
+  'RECORD_MODE',
+  'RECORD_SAMPLE_MS',
+  'RECORD_DURATION_MS',
+  'RECORD_MAX_CONCURRENT',
 ]);
 
 function failSetting(message: string): never {
@@ -395,6 +406,9 @@ for (const [name, value] of [
   ['TIMEOUT_EXTEND_MIN_PNL_PCT', TIMEOUT_EXTEND_MIN_PNL_PCT],
   ['MAX_HOLD_MS', MAX_HOLD_MS],
   ['SELL_COMPUTE_UNIT_PRICE', SELL_COMPUTE_UNIT_PRICE],
+  ['RECORD_SAMPLE_MS', RECORD_SAMPLE_MS],
+  ['RECORD_DURATION_MS', RECORD_DURATION_MS],
+  ['RECORD_MAX_CONCURRENT', RECORD_MAX_CONCURRENT],
 ] as const) {
   if (!Number.isFinite(value) || value < 0) {
     failSetting(`${name} must be a number that is zero or greater`);

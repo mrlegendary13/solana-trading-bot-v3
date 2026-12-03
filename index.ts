@@ -1,7 +1,7 @@
 import path from 'path';
 import { MarketCache, PoolCache } from './cache';
 import { Listeners } from './listeners';
-import { AccountInfo, Connection, KeyedAccountInfo, Keypair } from '@solana/web3.js';
+import { AccountInfo, Connection, KeyedAccountInfo, Keypair, PublicKey } from '@solana/web3.js';
 import { LIQUIDITY_STATE_LAYOUT_V4, MARKET_STATE_LAYOUT_V3, Token, TokenAmount } from '@raydium-io/raydium-sdk';
 import { AccountLayout, getAssociatedTokenAddressSync } from '@solana/spl-token';
 import { Bot, BotConfig } from './bot';
@@ -115,6 +115,10 @@ import {
   TIMEOUT_EXTEND_MIN_PNL_PCT,
   MAX_HOLD_MS,
   SELL_COMPUTE_UNIT_PRICE,
+  RECORD_MODE,
+  RECORD_SAMPLE_MS,
+  RECORD_DURATION_MS,
+  RECORD_MAX_CONCURRENT,
 } from './helpers';
 import { version } from './package.json';
 import { WarpTransactionExecutor } from './transactions/warp-transaction-executor';
@@ -127,6 +131,7 @@ import { BlockhashCache } from './helpers/blockhash-cache';
 import { attachWebsocketLogs } from './helpers/rpc-socket';
 import { acquireProcessLock, ProcessLockError } from './helpers/process-lock';
 import { loadStaticPumpAccounts } from './pump/static-accounts';
+import { MintRecorder } from './pump/recorder';
 
 function solLamports(sol: number): bigint {
   return BigInt(Math.round(sol * 1_000_000_000));
@@ -309,6 +314,56 @@ const runListener = async () => {
     process.exit(1);
   }
   logger.info('Bot is starting...');
+
+  if (RECORD_MODE) {
+    logger.info('RECORD_MODE is on. The bot will not buy, sell, or read a private key.');
+    const buyers = new BuyerTracker();
+    const recorder = new MintRecorder(connection, buyers, {
+      dir: path.join(process.cwd(), 'records'),
+      sampleMs: RECORD_SAMPLE_MS,
+      durationMs: RECORD_DURATION_MS,
+      maxConcurrent: RECORD_MAX_CONCURRENT,
+      maxSameSlotBuys: QUALITY_MAX_SAME_SLOT_BUYS,
+      filters: {
+        minCurveProgress: PUMP_MIN_CURVE_PROGRESS,
+        maxCurveProgress: PUMP_MAX_CURVE_PROGRESS,
+        minMarketCapSol: PUMP_MIN_MARKET_CAP_SOL,
+        maxMarketCapSol: PUMP_MAX_MARKET_CAP_SOL,
+        minDevBuySol: PUMP_MIN_DEV_BUY_SOL,
+        maxDevBuySol: PUMP_MAX_DEV_BUY_SOL,
+        maxCreatorHoldPercent: PUMP_MAX_CREATOR_HOLD_PERCENT,
+        minUniqueBuyers: PUMP_MIN_UNIQUE_BUYERS,
+        maxRealSol: PUMP_MAX_REAL_SOL,
+        skipMayhem: PUMP_SKIP_MAYHEM,
+        allowNonSolQuote: PUMP_ALLOW_NON_SOL_QUOTE,
+      },
+    });
+    const listeners = new Listeners(connection, buyers);
+    await listeners.start({
+      walletPublicKey: PublicKey.default,
+      quoteToken: Token.WSOL,
+      autoSell: false,
+      cacheNewMarkets: false,
+      enableRaydium: false,
+      enablePumpfun: ENABLE_PUMPFUN,
+      enablePumpswap: ENABLE_PUMPSWAP,
+    });
+    listeners.armWatchdog(WS_SILENCE_MS);
+    recorder.start();
+    listeners.on('pumpCreate', (event) => {
+      void recorder.observeCreate(event).catch((error) => logger.error({ error }, 'record pump create failed'));
+    });
+    listeners.on('pumpPool', (event) => {
+      void recorder.observePool(event).catch((error) => logger.error({ error }, 'record PumpSwap pool failed'));
+    });
+    const stop = () => {
+      recorder.stop();
+      process.exit(0);
+    };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+    return;
+  }
 
   if (!ENABLE_RAYDIUM && !ENABLE_PUMPFUN && !ENABLE_PUMPSWAP) {
     logger.error('Enable at least one of ENABLE_RAYDIUM, ENABLE_PUMPFUN, ENABLE_PUMPSWAP');
