@@ -186,6 +186,21 @@ export class PumpTrader {
       );
       return null;
     }
+    if (this.config.filters.skipMayhem && event.isMayhemMode) {
+      const message =
+        'Skipping pump buy: mayhem mode is enabled on this coin and PUMP_SKIP_MAYHEM=true. Set PUMP_SKIP_MAYHEM=false to buy mayhem-mode coins.';
+      this.rememberReject(mint, message);
+      this.momentumRows.delete(mint);
+      logger.info({ mint }, message);
+      return null;
+    }
+    if (this.blacklist.has(event.creator.toBase58())) {
+      const message = 'Pump -> creator is blacklisted';
+      this.rememberReject(mint, message);
+      this.momentumRows.delete(mint);
+      logger.info({ mint }, message);
+      return null;
+    }
 
     const tokenProgram = await this.resolveTokenProgram(event.mint, event.tokenProgram);
     if (!tokenProgram) {

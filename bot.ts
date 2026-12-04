@@ -42,6 +42,7 @@ import { PositionMonitor } from './pump/monitor';
 import { MomentumConfig, momentumEnabled } from './pump/momentum';
 import { BundleConfig } from './pump/bundle';
 import { DevHistoryConfig } from './pump/creator-history';
+import { enqueueRetry, nextRetry, OneTokenSlot, ScreenLimiter } from './pump/entry-slot';
 import { PoolGuardConfig } from './pump/pool-guard';
 
 export interface BotConfig {
@@ -102,6 +103,8 @@ export interface BotConfig {
   bundle?: BundleConfig;
   dev?: DevHistoryConfig;
   pool?: PoolGuardConfig;
+  maxConcurrentScreens: number;
+  slotRetryMaxAgeMs: number;
 }
 
 export class Bot {
@@ -112,7 +115,15 @@ export class Bot {
 
   // one token at the time
   private sellExecutionCount = 0;
-  private openPositionMint: string | null = null;
+  private readonly slot: OneTokenSlot;
+  private readonly screens: ScreenLimiter;
+  private slotQueue: Array<
+    | { kind: 'pump'; mint: string; at: number; screened: NonNullable<Awaited<ReturnType<PumpTrader['screenCreate']>>> }
+    | { kind: 'swap'; mint: string; at: number; screened: NonNullable<Awaited<ReturnType<PumpTrader['screenPool']>>> }
+  > = [];
+  private readonly screening = new Set<string>();
+  private readonly queuedMints = new Set<string>();
+  private drainingSlot = false;
   private readonly positions = new PositionBook();
   private readonly pumpTrader: PumpTrader;
   private positionMonitor?: PositionMonitor;
@@ -126,6 +137,11 @@ export class Bot {
     private readonly txExecutor: TransactionExecutor,
     readonly config: BotConfig,
   ) {
+    this.slot = new OneTokenSlot(
+      config.oneTokenAtATime,
+      () => this.sellExecutionCount > 0 || (this.positionMonitor?.openCount() ?? 0) > 0,
+    );
+    this.screens = new ScreenLimiter(config.maxConcurrentScreens);
     this.isWarp = txExecutor instanceof WarpTransactionExecutor;
     this.isJito = txExecutor instanceof JitoTransactionExecutor;
 
@@ -190,7 +206,7 @@ export class Bot {
     );
     if (momentumEnabled(config.momentum)) {
       this.pumpTrader.startMomentumWatch({
-        canBuy: (mint) => this.slotLooksFree(mint),
+        canBuy: (mint) => !this.screening.has(mint) && !this.queuedMints.has(mint) && this.slotFree(mint),
         buy: (event) => this.buyPump(event),
       });
     }
@@ -220,6 +236,9 @@ export class Bot {
     poolLpCheck?: boolean;
   }) {
     this.positionMonitor = new PositionMonitor(this.connection, this.pumpTrader, this.config.wallet.publicKey, config);
+    this.positionMonitor.setOnClosed(() => {
+      void this.drainSlotQueue();
+    });
     this.positionMonitor.setRaydiumSeller((mint, amount) => this.sellRaydiumHeld(mint, amount));
     this.positionMonitor.start();
     return this.positionMonitor.reconcile();
@@ -295,9 +314,6 @@ export class Bot {
     );
     return result.confirmed;
   }
-
-  private pendingEntryMint: string | null = null;
-  private readonly oneTokenLogAt = new Map<string, number>();
 
   attachBlockhashCache(cache: import('./helpers/blockhash-cache').BlockhashCache) {
     this.pumpTrader.attachBlockhashCache(cache);
@@ -603,6 +619,9 @@ export class Bot {
     } finally {
       if (trackedSell) {
         this.sellExecutionCount--;
+        if (this.sellExecutionCount === 0) {
+          void this.drainSlotQueue();
+        }
       }
     }
   }
@@ -774,54 +793,47 @@ export class Bot {
 
   public async buyPump(event: PumpCreateEvent) {
     const mint = event.mint.toBase58();
-    if (isQuoteAssetMint(mint)) {
+    if (isQuoteAssetMint(mint) || this.skipRejected(mint) || this.screening.has(mint) || this.queuedMints.has(mint)) {
       return;
     }
-    if (this.skipRejected(mint) || !this.slotFree(mint)) {
-      return;
-    }
+    this.screening.add(mint);
     try {
-      if (this.config.useSnipeList && !this.snipeListCache?.isInList(mint)) {
-        logger.debug({ mint }, 'Skipping pump buy because token is not in a snipe list');
-        return;
-      }
-      if (this.positions.get(mint)) {
-        return;
-      }
-      if (this.config.autoBuyDelay > 0) {
-        await sleep(this.config.autoBuyDelay);
-      }
-
-      const screened = await this.pumpTrader.screenCreate(event);
-      if (!screened) {
+      const screened = await this.screens.run(() => this.preparePump(event));
+      if (!screened || this.queuedMints.has(mint)) {
         return;
       }
       if (!this.beginPosition(mint)) {
+        this.queuePassedBuy({ kind: 'pump', mint, at: Date.now(), screened });
         return;
       }
-
       try {
-        const result = await this.pumpTrader.commitCreate(screened);
-        if (!result) {
-          return;
-        }
-        if (this.positionMonitor && this.config.autoSell) {
-          await this.positionMonitor.onBuy({
-            mint: event.mint,
-            tokenProgram: result.position.baseTokenProgram,
-            tokens: result.tokensOut,
-            solIn: result.solIn ?? BigInt(this.config.quoteAmount.raw.toString()),
-            pump: result.position,
-          });
-        }
+        await this.finishPump(screened);
       } catch (error) {
         logger.error({ mint, error }, 'Failed to buy pump token');
       } finally {
         this.endPosition(mint);
       }
     } finally {
-      this.releasePending(mint);
+      this.screening.delete(mint);
     }
+  }
+
+  private async preparePump(event: PumpCreateEvent) {
+    const mint = event.mint.toBase58();
+    if (this.skipRejected(mint)) {
+      return null;
+    }
+    if (this.config.useSnipeList && !this.snipeListCache?.isInList(mint)) {
+      logger.debug({ mint }, 'Skipping pump buy because token is not in a snipe list');
+      return null;
+    }
+    if (this.positions.get(mint)) {
+      return null;
+    }
+    if (this.config.autoBuyDelay > 0) {
+      await sleep(this.config.autoBuyDelay);
+    }
+    return this.pumpTrader.screenCreate(event);
   }
 
   public async buyPumpSwap(event: CreatePoolEvent) {
@@ -830,60 +842,137 @@ export class Bot {
     if (isQuoteAssetMint(hinted) && isQuoteAssetMint(hintedQuote)) {
       return;
     }
-    if (this.skipRejected(hinted) || this.skipRejected(hintedQuote) || !this.slotFree(isQuoteAssetMint(hinted) ? hintedQuote : hinted)) {
+    if (this.skipRejected(hinted) || this.skipRejected(hintedQuote)) {
       return;
     }
-    const claimed = isQuoteAssetMint(hinted) ? hintedQuote : hinted;
+    const screened = await this.screens.run(() => this.prepareSwap(event));
+    if (!screened) {
+      return;
+    }
+    const mint = screened.position.mint.toBase58();
+    if (isQuoteAssetMint(mint) || this.skipRejected(mint) || this.positions.get(mint) || this.queuedMints.has(mint)) {
+      return;
+    }
+    if (!this.beginPosition(mint)) {
+      this.queuePassedBuy({ kind: 'swap', mint, at: Date.now(), screened });
+      return;
+    }
     try {
-      if (
-        this.config.useSnipeList &&
-        !this.snipeListCache?.isInList(event.baseMint.toBase58()) &&
-        !this.snipeListCache?.isInList(event.quoteMint.toBase58())
-      ) {
-        logger.debug(
-          { baseMint: event.baseMint.toBase58(), quoteMint: event.quoteMint.toBase58() },
-          'Skipping PumpSwap buy because token is not in a snipe list',
-        );
-        return;
-      }
-      if (this.config.autoBuyDelay > 0) {
-        await sleep(this.config.autoBuyDelay);
-      }
+      await this.finishSwap(screened);
+    } catch (error) {
+      logger.error({ mint, error }, 'Failed to buy PumpSwap token');
+    } finally {
+      this.endPosition(mint);
+    }
+  }
 
-      const screened = await this.pumpTrader.screenPool(event);
-      if (!screened) {
-        return;
-      }
-      const mint = screened.position.mint.toBase58();
-      if (isQuoteAssetMint(mint) || this.skipRejected(mint)) {
-        return;
-      }
-      if (this.positions.get(mint) || !this.beginPosition(mint)) {
-        return;
-      }
+  private async prepareSwap(event: CreatePoolEvent) {
+    if (
+      this.config.useSnipeList &&
+      !this.snipeListCache?.isInList(event.baseMint.toBase58()) &&
+      !this.snipeListCache?.isInList(event.quoteMint.toBase58())
+    ) {
+      logger.debug(
+        { baseMint: event.baseMint.toBase58(), quoteMint: event.quoteMint.toBase58() },
+        'Skipping PumpSwap buy because token is not in a snipe list',
+      );
+      return null;
+    }
+    if (this.config.autoBuyDelay > 0) {
+      await sleep(this.config.autoBuyDelay);
+    }
+    return this.pumpTrader.screenPool(event);
+  }
 
-      try {
-        const result = await this.pumpTrader.commitPool(screened);
-        if (!result) {
+  private async finishPump(screened: NonNullable<Awaited<ReturnType<PumpTrader['screenCreate']>>>) {
+    const result = await this.pumpTrader.commitCreate(screened);
+    if (!result) {
+      return;
+    }
+    if (this.positionMonitor && this.config.autoSell) {
+      await this.positionMonitor.onBuy({
+        mint: screened.event.mint,
+        tokenProgram: result.position.baseTokenProgram,
+        tokens: result.tokensOut,
+        solIn: result.solIn ?? BigInt(this.config.quoteAmount.raw.toString()),
+        pump: result.position,
+      });
+    }
+  }
+
+  private async finishSwap(screened: NonNullable<Awaited<ReturnType<PumpTrader['screenPool']>>>) {
+    const result = await this.pumpTrader.commitPool(screened);
+    if (!result) {
+      return;
+    }
+    if (this.positionMonitor && this.config.autoSell) {
+      const tokenProgram = result.position.tokenIsBase ? result.position.baseTokenProgram : result.position.quoteTokenProgram;
+      await this.positionMonitor.onBuy({
+        mint: result.position.mint,
+        tokenProgram,
+        tokens: result.tokensOut,
+        solIn: result.solIn ?? BigInt(this.config.quoteAmount.raw.toString()),
+        swap: result.position,
+      });
+    }
+  }
+
+  private queuePassedBuy(item: (typeof this.slotQueue)[number]) {
+    if (this.config.slotRetryMaxAgeMs <= 0) {
+      logger.info({ mint: item.mint }, `Skipping ${item.mint}: one token at a time is on and retries are off`);
+      return;
+    }
+    this.slotQueue = enqueueRetry(this.slotQueue, item);
+    this.queuedMints.add(item.mint);
+    this.pumpTrader.stats.skip('one token at a time');
+    logger.info(
+      { mint: item.mint, holding: this.slot.holding },
+      `Skipping ${item.mint}: one token at a time is on. It will be retried if the slot frees while the coin is still fresh.`,
+    );
+  }
+
+  private async drainSlotQueue() {
+    if (this.drainingSlot) {
+      return;
+    }
+    this.drainingSlot = true;
+    try {
+      for (;;) {
+        const now = Date.now();
+        const { next, rest, expired } = nextRetry(this.slotQueue, now, this.config.slotRetryMaxAgeMs);
+        for (const row of expired) {
+          this.queuedMints.delete(row.mint);
+          logger.info({ mint: row.mint }, `Skipping ${row.mint}: the one-token slot freed after the retry window`);
+        }
+        if (!next) {
+          this.slotQueue = rest;
           return;
         }
-        if (this.positionMonitor && this.config.autoSell) {
-          const tokenProgram = result.position.tokenIsBase ? result.position.baseTokenProgram : result.position.quoteTokenProgram;
-          await this.positionMonitor.onBuy({
-            mint: result.position.mint,
-            tokenProgram,
-            tokens: result.tokensOut,
-            solIn: result.solIn ?? BigInt(this.config.quoteAmount.raw.toString()),
-            swap: result.position,
-          });
+        if (!this.slotFree(next.mint)) {
+          this.slotQueue = [next, ...rest];
+          return;
         }
-      } catch (error) {
-        logger.error({ mint, error }, 'Failed to buy PumpSwap token');
-      } finally {
-        this.endPosition(mint);
+        this.slotQueue = rest;
+        this.queuedMints.delete(next.mint);
+        if (!this.beginPosition(next.mint)) {
+          this.slotQueue = enqueueRetry(this.slotQueue, next);
+          this.queuedMints.add(next.mint);
+          return;
+        }
+        try {
+          if (next.kind === 'pump') {
+            await this.finishPump(next.screened);
+          } else {
+            await this.finishSwap(next.screened);
+          }
+        } catch (error) {
+          logger.error({ mint: next.mint, error }, 'Failed to buy a queued token');
+        } finally {
+          this.endPosition(next.mint);
+        }
       }
     } finally {
-      this.releasePending(claimed);
+      this.drainingSlot = false;
     }
   }
 
@@ -896,76 +985,24 @@ export class Bot {
     return true;
   }
 
-  private slotLooksFree(mint: string): boolean {
-    if (isQuoteAssetMint(mint)) {
-      return false;
-    }
-    if (!this.config.oneTokenAtATime) {
-      return true;
-    }
-    const openPositions = this.positionMonitor?.openCount() ?? 0;
-    return this.openPositionMint === null && this.pendingEntryMint === null && this.sellExecutionCount === 0 && openPositions === 0;
-  }
-
   private slotFree(mint: string): boolean {
     if (isQuoteAssetMint(mint)) {
       return false;
     }
-    if (!this.config.oneTokenAtATime) {
-      return true;
-    }
-    if (this.pendingEntryMint === mint) {
-      return true;
-    }
-    const openPositions = this.positionMonitor?.openCount() ?? 0;
-    const holding = this.openPositionMint;
-    const pending = this.pendingEntryMint;
-    if (holding !== null || pending !== null || this.sellExecutionCount > 0 || openPositions > 0) {
-      const every = Math.max(1_000, this.config.repeatLogMs || 60_000);
-      const last = this.oneTokenLogAt.get(mint) ?? 0;
-      const now = Date.now();
-      if (now - last >= every) {
-        this.oneTokenLogAt.set(mint, now);
-        const why = pending
-          ? `pending entry confirm for ${pending}`
-          : this.sellExecutionCount > 0
-            ? 'a sell is in progress'
-            : holding
-              ? `holding ${holding}`
-              : `watching ${openPositions} open position(s)`;
-        logger.info(
-          { mint, holding, openPositions, pendingEntry: pending },
-          `Skipping buy because one token at a time is on: ${why}`,
-        );
-        this.pumpTrader.stats.skip('one token at a time');
-      }
-      return false;
-    }
-    this.pendingEntryMint = mint;
-    return true;
+    return this.slot.slotFree(mint);
   }
 
   private beginPosition(mint: string): boolean {
-    if (!this.slotFree(mint)) {
+    if (isQuoteAssetMint(mint)) {
       return false;
     }
-    if (this.config.oneTokenAtATime) {
-      this.openPositionMint = mint;
-    }
-    return true;
+    return this.slot.beginPosition(mint);
   }
 
   private endPosition(mint: string) {
-    this.releasePending(mint);
-    if (!this.config.oneTokenAtATime || this.openPositionMint !== mint) {
-      return;
-    }
-    this.openPositionMint = null;
-  }
-
-  private releasePending(mint: string) {
-    if (this.pendingEntryMint === mint) {
-      this.pendingEntryMint = null;
+    this.slot.endPosition(mint);
+    if (!this.drainingSlot) {
+      void this.drainSlotQueue();
     }
   }
 

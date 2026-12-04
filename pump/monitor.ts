@@ -123,6 +123,12 @@ export class PositionMonitor {
     }
   }
 
+  private onClosed?: () => void;
+
+  setOnClosed(callback: () => void) {
+    this.onClosed = callback;
+  }
+
   isWatching(mint: string): boolean {
     return this.watched.has(mint);
   }
@@ -814,6 +820,7 @@ export class PositionMonitor {
     this.watched.delete(mint);
     this.exitLock.release(row.id);
     this.persist();
+    this.onClosed?.();
     const record = positionCloseRecord(reason);
     const holdMs = Date.now() - row.openedAtMs;
     if (!record.fills) {

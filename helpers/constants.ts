@@ -274,6 +274,10 @@ export const RECORD_HOLDER_MS = envNum('RECORD_HOLDER_MS', 30_000);
 export const RECORD_HOLDER_PER_SWEEP = envNum('RECORD_HOLDER_PER_SWEEP', 2);
 export const RECORD_CREATOR_HISTORY = envBool('RECORD_CREATOR_HISTORY', false);
 export const RECORD_BUNDLE_SLOTS = envNum('RECORD_BUNDLE_SLOTS', 3);
+// How many coin screens may read the RPC at once. The one-token slot is claimed only after a screen passes.
+export const MAX_CONCURRENT_SCREENS = envNum('MAX_CONCURRENT_SCREENS', 3);
+// A coin that passed screening while the slot was busy is retried if the slot frees within this many milliseconds.
+export const SLOT_RETRY_MAX_AGE_MS = envNum('SLOT_RETRY_MAX_AGE_MS', 10_000);
 
 const KNOWN_SETTINGS = new Set([
   'PRIVATE_KEY',
@@ -430,6 +434,8 @@ const KNOWN_SETTINGS = new Set([
   'RECORD_HOLDER_PER_SWEEP',
   'RECORD_CREATOR_HISTORY',
   'RECORD_BUNDLE_SLOTS',
+  'MAX_CONCURRENT_SCREENS',
+  'SLOT_RETRY_MAX_AGE_MS',
 ]);
 
 function failSetting(message: string): never {
@@ -543,6 +549,7 @@ for (const [name, value] of [
   ['RECORD_HOLDER_MS', RECORD_HOLDER_MS],
   ['RECORD_HOLDER_PER_SWEEP', RECORD_HOLDER_PER_SWEEP],
   ['RECORD_BUNDLE_SLOTS', RECORD_BUNDLE_SLOTS],
+  ['SLOT_RETRY_MAX_AGE_MS', SLOT_RETRY_MAX_AGE_MS],
 ] as const) {
   if (!Number.isFinite(value) || value < 0) {
     failSetting(`${name} must be a number that is zero or greater`);
@@ -550,6 +557,9 @@ for (const [name, value] of [
 }
 if (!Number.isFinite(RECORD_MAX_RPS) || RECORD_MAX_RPS < 1) {
   failSetting('RECORD_MAX_RPS must be a number that is 1 or greater');
+}
+if (!Number.isFinite(MAX_CONCURRENT_SCREENS) || MAX_CONCURRENT_SCREENS < 1) {
+  failSetting('MAX_CONCURRENT_SCREENS must be a number that is 1 or greater');
 }
 for (const name of [
   'ONE_TOKEN_AT_A_TIME',

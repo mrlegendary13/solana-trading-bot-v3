@@ -162,6 +162,8 @@ import {
   RECORD_HOLDER_PER_SWEEP,
   RECORD_CREATOR_HISTORY,
   RECORD_BUNDLE_SLOTS,
+  MAX_CONCURRENT_SCREENS,
+  SLOT_RETRY_MAX_AGE_MS,
 } from './helpers';
 import { version } from './package.json';
 import { WarpTransactionExecutor } from './transactions/warp-transaction-executor';
@@ -266,6 +268,7 @@ function printDetails(wallet: Keypair, quoteToken: Token, bot: Bot) {
   }
 
   logger.info(`Single token at the time: ${botConfig.oneTokenAtATime}`);
+  logger.info(`Max concurrent screens: ${botConfig.maxConcurrentScreens}, slot retry ${botConfig.slotRetryMaxAgeMs} ms`);
   logger.info(`Pre load existing markets: ${PRE_LOAD_EXISTING_MARKETS}`);
   logger.info(`Cache new markets: ${CACHE_NEW_MARKETS}`);
   logger.info(`Log level: ${LOG_LEVEL}`);
@@ -503,6 +506,8 @@ const runListener = async () => {
     quoteToken,
     quoteAmount: new TokenAmount(quoteToken, QUOTE_AMOUNT, false),
     oneTokenAtATime: ONE_TOKEN_AT_A_TIME,
+    maxConcurrentScreens: MAX_CONCURRENT_SCREENS,
+    slotRetryMaxAgeMs: SLOT_RETRY_MAX_AGE_MS,
     useSnipeList: USE_SNIPE_LIST,
     autoSell: AUTO_SELL,
     autoSellDelay: AUTO_SELL_DELAY,
