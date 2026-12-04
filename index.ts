@@ -1,6 +1,7 @@
+import path from 'path';
 import { MarketCache, PoolCache } from './cache';
 import { Listeners } from './listeners';
-import { AccountInfo, Connection, KeyedAccountInfo, Keypair } from '@solana/web3.js';
+import { AccountInfo, Connection, KeyedAccountInfo, Keypair, PublicKey } from '@solana/web3.js';
 import { LIQUIDITY_STATE_LAYOUT_V4, MARKET_STATE_LAYOUT_V3, Token, TokenAmount } from '@raydium-io/raydium-sdk';
 import { AccountLayout, getAssociatedTokenAddressSync } from '@solana/spl-token';
 import { Bot, BotConfig } from './bot';
@@ -70,6 +71,7 @@ import {
   SL_GRACE_MS,
   SL_CONFIRMATIONS,
   SELL_RETRY_INTERVAL_MS,
+  PNL_LOG_INTERVAL_MS,
   RPC_MIN_INTERVAL_MS,
   RPC_MAX_CONCURRENCY,
   RPC_HEAVY_INTERVAL_MS,
@@ -94,15 +96,91 @@ import {
   RUGCHECK_MAX_SCORE,
   RUGCHECK_TIMEOUT_MS,
   RUGCHECK_FAIL_OPEN,
+  MIN_SELL_OUT_FEE_MULTIPLE,
+  MAX_DUST_SELLS,
+  MAX_POSITION_SELL_FEES_SOL,
+  MIN_RECOVERED_VALUE_SOL,
+  RECONCILE_INTERVAL_MS,
+  MIN_SOL_RESERVE,
+  RPC_OUTAGE_WARN_MS,
+  WS_SILENCE_MS,
+  REPEAT_LOG_MS,
+  REENTRY_COOLDOWN_MS,
+  ENTRY_CONFIRM_DELAY_MS,
+  ENTRY_MAX_DROP_PCT,
+  ENTRY_MAX_RISE_PCT,
+  TRAILING_STOP_ACTIVATE_PCT,
+  TRAILING_STOP_PCT,
+  TRAIL_LOCK_MIN_PNL_PCT,
+  TIMEOUT_EXTEND_MIN_PNL_PCT,
+  MAX_HOLD_MS,
+  SELL_COMPUTE_UNIT_PRICE,
+  ENABLE_JUPITER_SELL,
+  JUPITER_SLIPPAGE_BPS,
+  JUPITER_TIMEOUT_MS,
+  JUPITER_PREFER_BPS,
+  JUPITER_API_KEY,
+  JUPITER_API_BASE,
+  RECORD_MODE,
+  RECORD_SAMPLE_MS,
+  RECORD_DURATION_MS,
+  RECORD_MAX_CONCURRENT,
+  RECORD_MAX_RPS,
+  RECORD_RPC_ENDPOINT,
+  RECORD_RPC_WEBSOCKET_ENDPOINT,
+  MOMENTUM_WATCH_MS,
+  MOMENTUM_POLL_MS,
+  MOMENTUM_MAX_WATCHED,
+  MIN_COIN_AGE_MS,
+  MOMENTUM_MIN_PROGRESS,
+  MOMENTUM_MAX_PROGRESS,
+  MOMENTUM_REAL_SOL_RISE_PCT,
+  MOMENTUM_WINDOW_MS,
+  MOMENTUM_MIN_UNIQUE_BUYERS,
+  MOMENTUM_MIN_NEW_BUYERS,
+  MOMENTUM_MIN_BUY_SELL_RATIO,
+  BUNDLE_CHECK,
+  BUNDLE_SLOTS,
+  BUNDLE_MAX_WALLETS,
+  BUNDLE_MAX_SOL_SHARE_PCT,
+  DEV_HISTORY,
+  DEV_HISTORY_FILE,
+  DEV_MAX_RUGGED,
+  DEV_MAX_DEAD_FAST,
+  DEV_MAX_SOLD_EARLY,
+  DEV_RUGGED_DROP_PCT,
+  DEV_DEAD_DROP_PCT,
+  DEV_DEAD_WINDOW_MS,
+  DEV_SOLD_EARLY_MS,
+  DEV_SOLD_CHECK,
+  DEV_SOLD_PCT,
+  POOL_DRAIN_PCT,
+  POOL_DRAIN_OBSERVE_MS,
+  POOL_LP_CHECK,
+  RECORD_HOLDERS,
+  RECORD_HOLDER_MS,
+  RECORD_HOLDER_PER_SWEEP,
+  RECORD_CREATOR_HISTORY,
+  RECORD_BUNDLE_SLOTS,
+  MAX_CONCURRENT_SCREENS,
+  SLOT_RETRY_MAX_AGE_MS,
 } from './helpers';
 import { version } from './package.json';
 import { WarpTransactionExecutor } from './transactions/warp-transaction-executor';
 import { JitoTransactionExecutor } from './transactions/jito-rpc-transaction-executor';
 import { DryRunTransactionExecutor } from './transactions/dry-run-transaction-executor';
 import { BuyerTracker, CreatorBlacklist } from './pump/tracking';
-import { limitConnection } from './helpers/rpc-limit';
-import { rpcFetch } from './helpers/rpc-fetch';
+import { limitConnection, recordMinIntervalMs, rejectWalletRpc, RpcLimitOptions } from './helpers/rpc-limit';
+import { rpcFetch, setRpcOutageWarnMs } from './helpers/rpc-fetch';
+import { BlockhashCache } from './helpers/blockhash-cache';
+import { attachWebsocketLogs } from './helpers/rpc-socket';
+import { acquireProcessLock, ProcessLockError, recordLockPath, tradingLockPath } from './helpers/process-lock';
 import { loadStaticPumpAccounts } from './pump/static-accounts';
+import { MintRecorder } from './pump/recorder';
+
+function solLamports(sol: number): bigint {
+  return BigInt(Math.round(sol * 1_000_000_000));
+}
 
 const staticCache = new Map<string, AccountInfo<Buffer>>();
 const rpcOptions = {
@@ -116,20 +194,46 @@ const rpcOptions = {
   staticCache,
 };
 
-function openConnection(endpoint: string, websocket: boolean): Connection {
-  return limitConnection(
-    new Connection(endpoint, {
-      wsEndpoint: websocket ? RPC_WEBSOCKET_ENDPOINT : undefined,
-      commitment: COMMITMENT_LEVEL,
-      fetch: rpcFetch,
-      disableRetryOnRateLimit: true,
-    }),
-    rpcOptions,
-  );
+function openConnection(
+  endpoint: string,
+  websocket: string | false,
+  options: RpcLimitOptions,
+  blockWallet: boolean,
+): Connection {
+  const raw = new Connection(endpoint, {
+    wsEndpoint: websocket || undefined,
+    commitment: COMMITMENT_LEVEL,
+    fetch: rpcFetch,
+    disableRetryOnRateLimit: true,
+  });
+  if (websocket) {
+    attachWebsocketLogs(raw);
+  }
+  const guarded = blockWallet ? rejectWalletRpc(raw) : raw;
+  return limitConnection(guarded, options);
 }
 
-const connection = openConnection(RPC_ENDPOINT, true);
-const sendConnection = SEND_RPC_ENDPOINT ? openConnection(SEND_RPC_ENDPOINT, false) : connection;
+const recordGapMs = recordMinIntervalMs(RECORD_MAX_RPS);
+const { staticCache: _traderCache, ...recordRpcOptions } = rpcOptions;
+const connection = RECORD_MODE
+  ? openConnection(
+      RECORD_RPC_ENDPOINT || RPC_ENDPOINT,
+      RECORD_RPC_WEBSOCKET_ENDPOINT || RPC_WEBSOCKET_ENDPOINT,
+      {
+        ...recordRpcOptions,
+        minIntervalMs: recordGapMs,
+        heavyIntervalMs: Math.max(recordGapMs, RPC_HEAVY_INTERVAL_MS),
+        maxConcurrency: 2,
+        sendIntervalMs: recordGapMs,
+      },
+      true,
+    )
+  : openConnection(RPC_ENDPOINT, RPC_WEBSOCKET_ENDPOINT, rpcOptions, false);
+const sendConnection = RECORD_MODE
+  ? connection
+  : SEND_RPC_ENDPOINT
+    ? openConnection(SEND_RPC_ENDPOINT, false, rpcOptions, false)
+    : connection;
 
 function printDetails(wallet: Keypair, quoteToken: Token, bot: Bot) {
   logger.info(`
@@ -164,6 +268,7 @@ function printDetails(wallet: Keypair, quoteToken: Token, bot: Bot) {
   }
 
   logger.info(`Single token at the time: ${botConfig.oneTokenAtATime}`);
+  logger.info(`Max concurrent screens: ${botConfig.maxConcurrentScreens}, slot retry ${botConfig.slotRetryMaxAgeMs} ms`);
   logger.info(`Pre load existing markets: ${PRE_LOAD_EXISTING_MARKETS}`);
   logger.info(`Cache new markets: ${CACHE_NEW_MARKETS}`);
   logger.info(`Log level: ${LOG_LEVEL}`);
@@ -192,6 +297,24 @@ function printDetails(wallet: Keypair, quoteToken: Token, bot: Bot) {
   logger.info(`Price check duration: ${botConfig.priceCheckDuration} ms`);
   logger.info(`Take profit: ${botConfig.takeProfit}%`);
   logger.info(`Stop loss: ${botConfig.stopLoss}%`);
+  logger.info(`Stop loss grace: ${SL_GRACE_MS} ms`);
+  logger.info(`Stop loss confirmations: ${SL_CONFIRMATIONS}`);
+  logger.info(`Take profit 0 disables the hard target`);
+  logger.info(
+    `Trailing stop activates at ${TRAILING_STOP_ACTIVATE_PCT}% and sells ${TRAILING_STOP_PCT} points off the peak, not below ${TRAIL_LOCK_MIN_PNL_PCT}%`,
+  );
+  logger.info(`Timeout extends above ${TIMEOUT_EXTEND_MIN_PNL_PCT}% until ${MAX_HOLD_MS} ms`);
+  logger.info(
+    `Entry confirm delay: ${ENTRY_CONFIRM_DELAY_MS} ms, max drop ${ENTRY_MAX_DROP_PCT}%, max rise ${ENTRY_MAX_RISE_PCT}%`,
+  );
+  logger.info(`Re-entry cooldown: ${REENTRY_COOLDOWN_MS} ms`);
+  logger.info(`Sell compute unit price: ${SELL_COMPUTE_UNIT_PRICE}`);
+  logger.info(`Min sell out fee multiple: ${MIN_SELL_OUT_FEE_MULTIPLE}`);
+  logger.info(`Max dust sells: ${MAX_DUST_SELLS}`);
+  logger.info(`Min SOL reserve: ${MIN_SOL_RESERVE} SOL`);
+  logger.info(`Min recovered value: ${MIN_RECOVERED_VALUE_SOL} SOL`);
+  logger.info(`Wallet reconcile interval: ${RECONCILE_INTERVAL_MS} ms`);
+  logger.info(`Process lock: ${tradingLockPath()}`);
 
   logger.info('- Snipe list -');
   logger.info(`Snipe list: ${botConfig.useSnipeList}`);
@@ -238,6 +361,13 @@ function printDetails(wallet: Keypair, quoteToken: Token, bot: Bot) {
     logger.info(`Max same-slot buys: ${botConfig.quality.maxSameSlotBuys}`);
     logger.info(`Min real SOL: ${botConfig.quality.minRealSol}`);
     logger.info(`RugCheck: ${botConfig.quality.rugcheck} max score ${botConfig.quality.rugcheckMaxScore}`);
+    logger.info(
+      `Momentum watch: ${MOMENTUM_WATCH_MS} ms, poll ${MOMENTUM_POLL_MS} ms, max ${MOMENTUM_MAX_WATCHED}, age ${MIN_COIN_AGE_MS} ms, progress ${MOMENTUM_MIN_PROGRESS}-${MOMENTUM_MAX_PROGRESS}, rise ${MOMENTUM_REAL_SOL_RISE_PCT}% / ${MOMENTUM_WINDOW_MS} ms, buyers ${MOMENTUM_MIN_UNIQUE_BUYERS} new ${MOMENTUM_MIN_NEW_BUYERS}, ratio ${MOMENTUM_MIN_BUY_SELL_RATIO}`,
+    );
+    logger.info(`Bundle check: ${BUNDLE_CHECK} slots ${BUNDLE_SLOTS} wallets ${BUNDLE_MAX_WALLETS} sol share ${BUNDLE_MAX_SOL_SHARE_PCT}%`);
+    logger.info(`Dev history: ${DEV_HISTORY} rugged ${DEV_MAX_RUGGED} dead ${DEV_MAX_DEAD_FAST} sold early ${DEV_MAX_SOLD_EARLY}`);
+    logger.info(`Dev sold check: ${DEV_SOLD_CHECK} at ${DEV_SOLD_PCT}%`);
+    logger.info(`Pool drain: ${POOL_DRAIN_PCT}% observe ${POOL_DRAIN_OBSERVE_MS} ms, LP check ${POOL_LP_CHECK}`);
   }
 
   logger.info(
@@ -252,7 +382,82 @@ function printDetails(wallet: Keypair, quoteToken: Token, bot: Bot) {
 
 const runListener = async () => {
   logger.level = LOG_LEVEL;
+  setRpcOutageWarnMs(RPC_OUTAGE_WARN_MS);
+  try {
+    const lockPath = RECORD_MODE ? recordLockPath() : tradingLockPath();
+    acquireProcessLock(lockPath, RECORD_MODE ? 'recorder' : 'trader');
+    logger.info({ lock: lockPath }, 'Process lock acquired');
+  } catch (error) {
+    logger.error(error instanceof ProcessLockError ? error.message : 'Could not acquire the process lock');
+    process.exit(1);
+  }
   logger.info('Bot is starting...');
+
+  if (RECORD_MODE) {
+    if (PRIVATE_KEY.trim()) {
+      logger.error('RECORD_MODE refused to start because a private key is loaded.');
+      process.exit(1);
+    }
+    logger.info(
+      `RECORD_MODE is on. No wallet, no private key, no sells. RPC cap ${RECORD_MAX_RPS}/s. Lock ${recordLockPath()}.`,
+    );
+    const buyers = new BuyerTracker();
+    const recorder = new MintRecorder(connection, buyers, {
+      dir: path.join(process.cwd(), 'records'),
+      sampleMs: RECORD_SAMPLE_MS,
+      durationMs: RECORD_DURATION_MS,
+      maxConcurrent: RECORD_MAX_CONCURRENT,
+      maxSameSlotBuys: QUALITY_MAX_SAME_SLOT_BUYS,
+      bundleSlots: RECORD_BUNDLE_SLOTS,
+      holders: RECORD_HOLDERS,
+      holderMs: RECORD_HOLDER_MS,
+      holdersPerSweep: RECORD_HOLDER_PER_SWEEP,
+      creatorHistory: RECORD_CREATOR_HISTORY,
+      historyFile: DEV_HISTORY_FILE,
+      ruggedDropPct: DEV_RUGGED_DROP_PCT,
+      deadDropPct: DEV_DEAD_DROP_PCT,
+      deadWindowMs: DEV_DEAD_WINDOW_MS,
+      devSoldEarlyMs: DEV_SOLD_EARLY_MS,
+      filters: {
+        minCurveProgress: PUMP_MIN_CURVE_PROGRESS,
+        maxCurveProgress: PUMP_MAX_CURVE_PROGRESS,
+        minMarketCapSol: PUMP_MIN_MARKET_CAP_SOL,
+        maxMarketCapSol: PUMP_MAX_MARKET_CAP_SOL,
+        minDevBuySol: PUMP_MIN_DEV_BUY_SOL,
+        maxDevBuySol: PUMP_MAX_DEV_BUY_SOL,
+        maxCreatorHoldPercent: PUMP_MAX_CREATOR_HOLD_PERCENT,
+        minUniqueBuyers: PUMP_MIN_UNIQUE_BUYERS,
+        maxRealSol: PUMP_MAX_REAL_SOL,
+        skipMayhem: PUMP_SKIP_MAYHEM,
+        allowNonSolQuote: PUMP_ALLOW_NON_SOL_QUOTE,
+      },
+    });
+    const listeners = new Listeners(connection, buyers);
+    await listeners.start({
+      walletPublicKey: PublicKey.default,
+      quoteToken: Token.WSOL,
+      autoSell: false,
+      cacheNewMarkets: false,
+      enableRaydium: false,
+      enablePumpfun: ENABLE_PUMPFUN,
+      enablePumpswap: ENABLE_PUMPSWAP,
+    });
+    listeners.armWatchdog(WS_SILENCE_MS);
+    recorder.start();
+    listeners.on('pumpCreate', (event) => {
+      void recorder.observeCreate(event).catch((error) => logger.error({ error }, 'record pump create failed'));
+    });
+    listeners.on('pumpPool', (event) => {
+      void recorder.observePool(event).catch((error) => logger.error({ error }, 'record PumpSwap pool failed'));
+    });
+    const stop = () => {
+      recorder.stop();
+      process.exit(0);
+    };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+    return;
+  }
 
   if (!ENABLE_RAYDIUM && !ENABLE_PUMPFUN && !ENABLE_PUMPSWAP) {
     logger.error('Enable at least one of ENABLE_RAYDIUM, ENABLE_PUMPFUN, ENABLE_PUMPSWAP');
@@ -301,6 +506,8 @@ const runListener = async () => {
     quoteToken,
     quoteAmount: new TokenAmount(quoteToken, QUOTE_AMOUNT, false),
     oneTokenAtATime: ONE_TOKEN_AT_A_TIME,
+    maxConcurrentScreens: MAX_CONCURRENT_SCREENS,
+    slotRetryMaxAgeMs: SLOT_RETRY_MAX_AGE_MS,
     useSnipeList: USE_SNIPE_LIST,
     autoSell: AUTO_SELL,
     autoSellDelay: AUTO_SELL_DELAY,
@@ -362,11 +569,74 @@ const runListener = async () => {
       rugcheckTimeoutMs: RUGCHECK_TIMEOUT_MS,
       rugcheckFailOpen: RUGCHECK_FAIL_OPEN,
     },
+    minSolReserveLamports: solLamports(MIN_SOL_RESERVE),
+    minSellOutFeeMultiple: MIN_SELL_OUT_FEE_MULTIPLE,
+    maxDustSells: MAX_DUST_SELLS,
+    maxSellFeesLamports: solLamports(MAX_POSITION_SELL_FEES_SOL),
+    entryConfirmDelayMs: ENTRY_CONFIRM_DELAY_MS,
+    entryMaxDropPct: ENTRY_MAX_DROP_PCT,
+    entryMaxRisePct: ENTRY_MAX_RISE_PCT,
+    reentryCooldownMs: REENTRY_COOLDOWN_MS,
+    sellUnitPrice: SELL_COMPUTE_UNIT_PRICE,
+    jupiter: {
+      enabled: ENABLE_JUPITER_SELL,
+      slippageBps: JUPITER_SLIPPAGE_BPS,
+      timeoutMs: JUPITER_TIMEOUT_MS,
+      preferBps: JUPITER_PREFER_BPS,
+      apiKey: JUPITER_API_KEY,
+      apiBase: JUPITER_API_BASE,
+      unitPriceMicroLamports: SELL_COMPUTE_UNIT_PRICE,
+    },
+    repeatLogMs: REPEAT_LOG_MS,
+    momentum: {
+      watchMs: MOMENTUM_WATCH_MS,
+      pollMs: MOMENTUM_POLL_MS,
+      maxWatched: MOMENTUM_MAX_WATCHED,
+      minAgeMs: MIN_COIN_AGE_MS,
+      minProgress: MOMENTUM_MIN_PROGRESS,
+      maxProgress: MOMENTUM_MAX_PROGRESS,
+      risePct: MOMENTUM_REAL_SOL_RISE_PCT,
+      windowMs: MOMENTUM_WINDOW_MS,
+      minUniqueBuyers: MOMENTUM_MIN_UNIQUE_BUYERS,
+      minNewBuyers: MOMENTUM_MIN_NEW_BUYERS,
+      minBuySellRatio: MOMENTUM_MIN_BUY_SELL_RATIO,
+    },
+    bundle: {
+      enabled: BUNDLE_CHECK,
+      slots: BUNDLE_SLOTS,
+      maxWallets: BUNDLE_MAX_WALLETS,
+      maxSolSharePct: BUNDLE_MAX_SOL_SHARE_PCT,
+    },
+    dev: {
+      enabled: DEV_HISTORY,
+      file: DEV_HISTORY_FILE,
+      maxRugged: DEV_MAX_RUGGED,
+      maxDeadFast: DEV_MAX_DEAD_FAST,
+      maxSoldEarly: DEV_MAX_SOLD_EARLY,
+      ruggedDropPct: DEV_RUGGED_DROP_PCT,
+      deadDropPct: DEV_DEAD_DROP_PCT,
+      deadWindowMs: DEV_DEAD_WINDOW_MS,
+      devSoldEarlyMs: DEV_SOLD_EARLY_MS,
+      soldCheck: DEV_SOLD_CHECK,
+      soldPct: DEV_SOLD_PCT,
+    },
+    pool: {
+      drainPct: POOL_DRAIN_PCT,
+      observeMs: POOL_DRAIN_OBSERVE_MS,
+      lpCheck: POOL_LP_CHECK,
+    },
     staticGlobal:
       ENABLE_PUMPFUN || ENABLE_PUMPSWAP ? (await loadStaticPumpAccounts(connection, staticCache)).global : null,
   };
 
   const bot = new Bot(connection, marketCache, poolCache, txExecutor, botConfig);
+  const blockhashes = new BlockhashCache(connection);
+  blockhashes.start();
+  bot.attachBlockhashCache(blockhashes);
+  const logSession = () => logger.info(bot.sessionSummary());
+  const sessionTimer = setInterval(logSession, 600_000);
+  sessionTimer.unref?.();
+  process.on('beforeExit', logSession);
   const valid = await bot.validate();
 
   if (!valid) {
@@ -383,7 +653,20 @@ const runListener = async () => {
       graceMs: SL_GRACE_MS,
       confirmations: SL_CONFIRMATIONS,
       sellRetryIntervalMs: SELL_RETRY_INTERVAL_MS,
+      pnlLogIntervalMs: PNL_LOG_INTERVAL_MS,
+      repeatLogMs: REPEAT_LOG_MS,
+      minRecoveredValueLamports: solLamports(MIN_RECOVERED_VALUE_SOL),
+      maxDustSells: MAX_DUST_SELLS,
       useWebsocket: PRICE_CHECK_WEBSOCKET,
+      dryRun: DRY_RUN,
+      trailingActivatePct: TRAILING_STOP_ACTIVATE_PCT,
+      trailingStopPct: TRAILING_STOP_PCT,
+      trailLockMinPnlPct: TRAIL_LOCK_MIN_PNL_PCT,
+      extendMinPnlPct: TIMEOUT_EXTEND_MIN_PNL_PCT,
+      maxHoldMs: MAX_HOLD_MS,
+      reconcileIntervalMs: RECONCILE_INTERVAL_MS,
+      poolDrainPct: POOL_DRAIN_PCT,
+      poolLpCheck: POOL_LP_CHECK,
     });
   }
 
@@ -402,6 +685,7 @@ const runListener = async () => {
     enablePumpfun: ENABLE_PUMPFUN,
     enablePumpswap: ENABLE_PUMPSWAP,
   });
+  listeners.armWatchdog(WS_SILENCE_MS);
 
   listeners.on('market', (updatedAccountInfo: KeyedAccountInfo) => {
     const marketState = MARKET_STATE_LAYOUT_V3.decode(updatedAccountInfo.accountInfo.data);

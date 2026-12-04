@@ -25,7 +25,7 @@ Still present, and intentional:
 1. Install Node.js 18 or newer.
 2. `npm install`
 3. Copy `.env.example` to `.env` and set `PRIVATE_KEY`.
-4. Wrap SOL to WSOL if Raydium is enabled (`QUOTE_MINT=WSOL`). pump.fun bonding-curve buys spend native SOL. PumpSwap wraps SOL inside the buy transaction.
+4. Wrap SOL inside a PumpSwap or Raydium transaction and close the wrapped-SOL account in that same transaction. pump.fun bonding-curve trades already spend native SOL. You do not wrap by hand.
 5. `npm run start`
 
 `QUOTE_AMOUNT=0.001` is smaller than the rent for a token account (about 0.00203928 SOL), so that size cannot be profitable. The example uses 0.05 SOL.
@@ -45,6 +45,7 @@ Still present, and intentional:
 ### Bot
 
 - `LOG_LEVEL` — pino level. Example: `info`.
+- `CONSOLE_MODE` — `quiet` or `normal`. The example uses `quiet`. Unset stays `normal`. Quiet hides skip, filter, reject, and `Position PnL` lines from the console. Warnings, errors, the startup banner, buys, sells, position open/close, exit triggers, and the 10-minute session summary stay. The recorder console keeps summaries and errors the same way. The log file is not filtered.
 - `ONE_TOKEN_AT_A_TIME` — only one open position at a time. Filters do not take this slot. It is taken when a buy is sent (or simulated) and released when that attempt finishes, including dry-run, errors, and timeouts. A dry-run pump position stays open through the simulated price watch and simulated sell. The skip log names the mint that is holding the slot.
 - `PRE_LOAD_EXISTING_MARKETS` — load existing OpenBook markets at startup. Do not use this on a public RPC. Raydium only.
 - `CACHE_NEW_MARKETS` — subscribe to new OpenBook markets. Raydium only.
@@ -57,7 +58,7 @@ Still present, and intentional:
 
 ### Venues
 
-- `ENABLE_RAYDIUM` — new Raydium AMM v4 pools.
+- `ENABLE_RAYDIUM` — Raydium AMM v4. Default off in `.env.example`. Pump.fun coins graduate to PumpSwap. Raydium LaunchLab is the other pump-like launcher and graduates to CPMM, which this build does not swap. AMM v4 wraps and unwraps native SOL inside the buy and the sell. Startup closes leftover WSOL and does not require that account to exist.
 - `ENABLE_PUMPFUN` — new pump.fun bonding curves (`buy_exact_quote_in_v3` / `sell_v3`).
 - `ENABLE_PUMPSWAP` — new canonical PumpSwap graduation pools (`buy_exact_quote_in_v2` / `sell_v2`).
 
@@ -76,17 +77,69 @@ Raydium pool-size, burn, and socials filters do not run on pump venues. Mint ren
 - `AUTO_SELL` — sell when the wallet's token account changes. With `DRY_RUN`, the sell path runs from the quoted fill because no token account is created.
 - `MAX_SELL_RETRIES` — sell attempts. Slippage increases by `SELL_SLIPPAGE_STEP` each time, and the last attempt accepts any output.
 - `AUTO_SELL_DELAY` — milliseconds before the sell path starts.
+- `MIN_RECOVERED_VALUE_SOL` — do not watch a wallet token bag worth less than this. Default `0.003`.
+- `RECONCILE_INTERVAL_MS` — how often to adopt an untracked bag and put it under take-profit, stop-loss, and the trailing stop. Default `120000`. `0` checks only at startup. A bag uses the SOL from its buy transaction when that transaction can be read, and otherwise the current sell value.
+- `RECORD_MODE` — watch pump.fun and PumpSwap creates and write samples. It uses `data/record.lock`, writes `logs/record-YYYY-MM-DD.log`, and does not read a private key, the wallet, or token accounts. The trading process keeps `data/bot.lock` and `logs/YYYY-MM-DD.log`.
+- `RECORD_SAMPLE_MS` / `RECORD_DURATION_MS` / `RECORD_MAX_CONCURRENT` — sample each new mint, including filtered ones, every 2 seconds for 5 minutes, at most 40 at once. Files are `records/YYYY-MM-DD.jsonl` (UTC date), appended and fsynced per line.
+- `RECORD_MAX_RPS` — hard cap for the recorder process. Default `8` (one read every 125 ms). The trader keeps its own limiter.
+- `RECORD_RPC_ENDPOINT` / `RECORD_RPC_WEBSOCKET_ENDPOINT` — optional. Empty uses `RPC_ENDPOINT` and `RPC_WEBSOCKET_ENDPOINT`.
+
+### Recording and backtest
+
+Recording does not open the trading lock, the trading log, or the wallet. A wallet, sell, or send call throws before it is sent. Account notifications supply reserves. A quiet curve is polled inside `RECORD_MAX_RPS` (default 8, one start every 125 ms). The trader's limiter is unchanged. Each PowerShell window has its own environment: `$env:RECORD_MODE` in the recorder window does not change the trading window, and dotenv does not replace a variable the shell already set.
+
+Two windows, from the repo directory. Window 1, live trading:
+
+```
+npm start
+```
+
+Window 2, recorder:
+
+```
+$env:RECORD_MODE="true"
+npm start
+```
+
+Stop with Ctrl+C. The file handle is closed on the way out.
+
+Replay the JSONL offline. PowerShell does not expand the glob, so the script does:
+
+```
+npm run backtest -- records/*.jsonl
+```
+
+The replay buys 0.02 SOL with 5% entry slippage and 0.0003 SOL of round-trip fees, caps a mayhem sell at the real SOL in the curve, and fills at the first sample at or after the signal plus `BACKTEST_LATENCY_MS` (default 3000). The grid is the current sniper baseline plus momentum rules (progress band, real-SOL rise, rising unique buyers, new buyers in the window, buy/sell ratio, minimum age, bundle size, creator history, holder concentration, and a PumpSwap buyer rule) crossed with stop-loss, trailing, take-profit, max hold, and a PumpSwap pool-drain exit. PumpSwap samples are scored when the file has them. Rules are ranked by net SOL on the later half of mints. The earlier half is reported beside them and is not used for the rank.
+
+`newbot.env` is a dry-run trading profile with the momentum watchlist on. `testanalysis.env` is a recorder profile with holder, bundle, and creator-history logging on. Neither file has a key or an RPC URL. Copy the lines you want into `.env`, or load a file in PowerShell and then start:
+
+```
+Get-Content .\testanalysis.env | Where-Object { $_ -notmatch '^\s*#' -and $_.Trim() -ne '' } | ForEach-Object { $k,$v = $_.Split('=',2); Set-Item -Path "env:$k" -Value $v }
+npm start
+```
+
+One command per line. A value set in the shell is kept, because `.env` does not override it. `MOMENTUM_WATCH_MS=0` leaves the one-shot buy. Mayhem, creator, and safety rejects still stick for the session.
+
 - `PRICE_CHECK_INTERVAL` — heartbeat, in milliseconds, for take-profit and stop-loss. `0` disables both.
 - `PRICE_CHECK_DURATION` — give up and sell after this many milliseconds.
 - `PRICE_CHECK_WEBSOCKET` — also reprice when the Raydium quote vault, bonding curve, or PumpSwap quote vault changes. Polling still runs if the socket dies.
 - `SL_GRACE_MS` — ignore stop-loss for this many milliseconds after the buy. Default `2000`.
 - `SL_CONFIRMATIONS` — stop-loss readings required in a row. Default `2`.
-- `SELL_RETRY_INTERVAL_MS` — after `MAX_SELL_RETRIES`, wait this long and try the sell again. Default `15000`. The position stays open until the balance is gone.
+- `SELL_RETRY_INTERVAL_MS` — after a sell fails, wait this long before trying again. Default `15000`. Each attempt re-reads the balance and the curve. A program error such as Overflow is not sent again unchanged.
+- `PNL_LOG_INTERVAL_MS` — how often an open position logs `Position PnL` at info. Default `10000`. `0` disables it. Take profit and stop loss still log their own trigger line.
 - `RPC_MIN_INTERVAL_MS` — gap between RPC starts. Default `20`, which is 50 requests per second, the Helius Developer cap.
 - `RPC_MAX_CONCURRENCY` — RPC calls in flight. Default `8`.
 - `RPC_HEAVY_INTERVAL_MS` — gap before `getProgramAccounts` and `getTokenLargestAccounts`. Default `40` (25 per second, the Developer `getProgramAccounts` cap).
 - `RPC_SEND_INTERVAL_MS` — gap between `sendTransaction` calls only. Default `200` (5 per second, the Developer send cap). Reads are not delayed by it.
-- `TAKE_PROFIT` / `STOP_LOSS` — percent from the quote spent.
+- `TAKE_PROFIT` / `STOP_LOSS` — percent from the quote spent. `TAKE_PROFIT=0` disables the hard target. The stop loss stays on.
+- `TRAILING_STOP_ACTIVATE_PCT` / `TRAILING_STOP_PCT` — after PnL reaches the activation percent, sell when it falls that many points from the peak. `TRAILING_STOP_ACTIVATE_PCT=0` disables the trailing stop. The sell uses the cached blockhash, the sell accounts saved at buy time, and `SELL_COMPUTE_UNIT_PRICE`.
+- `TRAIL_LOCK_MIN_PNL_PCT` — once the trail is armed, the trail stop is `max(peak - TRAILING_STOP_PCT, this percent)`. The hard stop loss still sells below it. `0` disables the floor.
+- `TIMEOUT_EXTEND_MIN_PNL_PCT` / `MAX_HOLD_MS` — at `PRICE_CHECK_DURATION`, a position still up by at least the extend percent is not sold. The trailing stop runs until `MAX_HOLD_MS`.
+- `ENTRY_CONFIRM_DELAY_MS` / `ENTRY_MAX_DROP_PCT` / `ENTRY_MAX_RISE_PCT` — wait, fetch fresh reserves, and re-quote the executable sell value of the planned buy before sending it. Skip when that value, real SOL, or price is down by more than the drop percent, or when any of those rose by more than the rise percent. `ENTRY_CONFIRM_DELAY_MS=0` disables the check. `ENTRY_MAX_RISE_PCT=0` disables only the chase guard.
+- `REENTRY_COOLDOWN_MS` — no buy of a mint that exited, on either venue, until this elapses. A stop-loss blocks that mint for the rest of the session.
+- `SELL_COMPUTE_UNIT_PRICE` — priority fee for sells, in micro-lamports. Defaults to twice `COMPUTE_UNIT_PRICE`. Jupiter sells use the same price.
+- `ENABLE_JUPITER_SELL` — after the native sell, or when Jupiter's quote is better by `JUPITER_PREFER_BPS`, sell through Jupiter and unwrap back to native SOL. A mint with no route keeps the native retry. Default off unless set. The example turns it on.
+- `JUPITER_SLIPPAGE_BPS` / `JUPITER_TIMEOUT_MS` / `JUPITER_PREFER_BPS` — 1500 bps, 1500 ms, and 100 bps. `JUPITER_API_KEY` is optional.
 - `SELL_SLIPPAGE` — starting sell slippage percent.
 - `SELL_SLIPPAGE_STEP` — added on each failed sell, capped at 99 until the final attempt.
 
@@ -190,7 +243,7 @@ Sender with an API key is 50 requests per second on every plan. The keyless `/fa
 
 A failed buy logs `buy attempt failed` with the signature and the simulation or confirmation error. `BuySlippageBelowMinTokensOut` (6042) is re-quoted and retried. Other program errors and `insufficient lamports` are not retried. `DRY_RUN=true` simulates the signed transaction and stops on the first successful simulation. Keep about 0.006 SOL free above `QUOTE_AMOUNT` for the token account, the pump volume account, and the priority fee. At 250,000 compute units and a compute price of 200,000 micro-lamports, the priority fee is 0.00005 SOL.
 
-Each open position logs `Position opened` with the SOL that actually went into the trade, the take-profit price, and the stop-loss price. Debug lines show the mark. `Sell triggered` names the reason (`take-profit`, `stop-loss`, or `timeout`). The same lines are written to `logs/YYYY-MM-DD.log`. On startup the bot rebuilds positions from the wallet's token balances. A recovered coin is marked at the current sell value so it is not stop-sold immediately. When a bonding curve graduates, the position switches to the canonical PumpSwap pool.
+Each open position logs `Position opened` with the SOL that actually went into the trade, the take-profit price, and the stop-loss price. Debug lines show the mark. `Sell triggered` names the reason (`take-profit`, `stop-loss`, or `timeout`). The same lines are written to `logs/YYYY-MM-DD.log`. On startup, and every `RECONCILE_INTERVAL_MS`, the bot adopts wallet token bags worth at least `MIN_RECOVERED_VALUE_SOL`. The entry is the buy transaction's SOL when that transaction can be read, and otherwise the current sell value. When a bonding curve graduates, the position switches to the canonical PumpSwap pool.
 
 ## Scripts
 

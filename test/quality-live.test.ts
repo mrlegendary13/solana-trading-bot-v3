@@ -34,13 +34,23 @@ interface Report {
 }
 
 async function report(mint: string): Promise<Report> {
-  const response = await fetch(`https://api.rugcheck.xyz/v1/tokens/${mint}/report`, {
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!response.ok) {
-    throw new Error(`rugcheck report ${response.status} for ${mint}`);
+  let last = `rugcheck report failed for ${mint}`;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+    }
+    const response = await fetch(`https://api.rugcheck.xyz/v1/tokens/${mint}/report`, {
+      signal: AbortSignal.timeout(8000),
+    });
+    if (response.ok) {
+      return (await response.json()) as Report;
+    }
+    last = `rugcheck report ${response.status} for ${mint}`;
+    if (response.status !== 400 && response.status !== 429 && response.status < 500) {
+      break;
+    }
   }
-  return (await response.json()) as Report;
+  throw new Error(last);
 }
 
 function asAmount(value: number): bigint {

@@ -1,6 +1,47 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import { AccountInfo, Connection, PublicKey } from '@solana/web3.js';
 import { sleep } from './promises';
 import { isTransientRpcError } from './rpc-error';
+
+const rpcPriority = new AsyncLocalStorage<boolean>();
+
+/** Gap between recorder RPC starts. 8 RPS is 125 ms. */
+export function recordMinIntervalMs(maxRps: number): number {
+  const rps = Math.max(1, maxRps);
+  return Math.ceil(1000 / rps);
+}
+
+const WALLET_RPC = new Set([
+  'getBalance',
+  'getParsedTokenAccountsByOwner',
+  'getTokenAccountsByOwner',
+  'getTokenAccountBalance',
+  'getSignaturesForAddress',
+  'sendRawTransaction',
+  'simulateTransaction',
+  'requestAirdrop',
+  'sendTransaction',
+]);
+
+/** Throws if record mode reaches a wallet, sell, or send method. Market-account reads still pass. */
+export function rejectWalletRpc<T extends object>(connection: T): T {
+  return new Proxy(connection, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && WALLET_RPC.has(prop)) {
+        return () => {
+          throw new Error(`RECORD_MODE tried to call ${prop}. The recorder does not touch the wallet.`);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+    },
+  });
+}
+
+/** Price quotes jump the read queue. They still share the same rate limit and send pacer. */
+export function withRpcPriority<T>(run: () => Promise<T>): Promise<T> {
+  return rpcPriority.run(true, run);
+}
 
 const LIMITED = new Set([
   'getAccountInfo',
@@ -77,7 +118,7 @@ export function limitConnection(connection: Connection, options: number | RpcLim
             if (prop === 'sendRawTransaction') {
               await paceSend();
             }
-            await gate.acquire(gap);
+            await gate.acquire(gap, rpcPriority.getStore() === true);
             try {
               return await method.apply(target, args);
             } finally {
@@ -139,14 +180,15 @@ export function createSendPacer(intervalMs: number): () => Promise<void> {
 
 class RpcGate {
   private inFlight = 0;
+  private readonly priorityWaiters: Array<() => void> = [];
   private readonly waiters: Array<() => void> = [];
   private nextAt = 0;
 
   constructor(private readonly maxConcurrency: number) {}
 
-  async acquire(gapMs: number): Promise<void> {
+  async acquire(gapMs: number, priority = false): Promise<void> {
     if (this.inFlight >= this.maxConcurrency) {
-      await new Promise<void>((resolve) => this.waiters.push(resolve));
+      await new Promise<void>((resolve) => (priority ? this.priorityWaiters : this.waiters).push(resolve));
     } else {
       this.inFlight += 1;
     }
@@ -159,7 +201,7 @@ class RpcGate {
   }
 
   release() {
-    const next = this.waiters.shift();
+    const next = this.priorityWaiters.shift() ?? this.waiters.shift();
     if (next) {
       next();
       return;

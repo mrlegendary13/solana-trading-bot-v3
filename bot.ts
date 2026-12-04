@@ -9,12 +9,13 @@ import {
 import {
   createAssociatedTokenAccountIdempotentInstruction,
   createCloseAccountInstruction,
-  getAccount,
   getAssociatedTokenAddress,
   RawAccount,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
+  NATIVE_MINT,
 } from '@solana/spl-token';
+import { isQuoteAssetMint } from './pump/constants';
 import { Liquidity, LiquidityPoolKeysV4, LiquidityStateV4, Percent, Token, TokenAmount } from '@raydium-io/raydium-sdk';
 import { MarketCache, PoolCache, SnipeListCache } from './cache';
 import { PoolFilters } from './filters';
@@ -26,6 +27,9 @@ import BN from 'bn.js';
 import { WarpTransactionExecutor } from './transactions/warp-transaction-executor';
 import { JitoTransactionExecutor } from './transactions/jito-rpc-transaction-executor';
 import { TOKEN_ACCOUNT_RENT_LAMPORTS } from './pump/constants';
+import { raydiumBuyInstructions, raydiumSellInstructions, sweepWrappedSol } from './pump/wsol-route';
+import { JupiterConfig } from './pump/jupiter';
+import { entryMomentumReason } from './pump/entry-check';
 import { CreatePoolEvent, PumpCreateEvent } from './pump/events';
 import { PumpFilterConfig } from './pump/filters';
 import { PositionBook } from './pump/positions';
@@ -35,6 +39,11 @@ import { BuyerTracker, CreatorBlacklist } from './pump/tracking';
 import { PumpTrader } from './pump/trader';
 import { sellSlippageForAttempt } from './pump/quotes';
 import { PositionMonitor } from './pump/monitor';
+import { MomentumConfig, momentumEnabled } from './pump/momentum';
+import { BundleConfig } from './pump/bundle';
+import { DevHistoryConfig } from './pump/creator-history';
+import { enqueueRetry, nextRetry, OneTokenSlot, ScreenLimiter } from './pump/entry-slot';
+import { PoolGuardConfig } from './pump/pool-guard';
 
 export interface BotConfig {
   wallet: Keypair;
@@ -79,6 +88,23 @@ export interface BotConfig {
   staticGlobal: PumpGlobalAccount | null;
   blacklist: CreatorBlacklist;
   buyers: BuyerTracker;
+  minSolReserveLamports: bigint;
+  minSellOutFeeMultiple: number;
+  maxDustSells: number;
+  maxSellFeesLamports: bigint;
+  entryConfirmDelayMs: number;
+  entryMaxDropPct: number;
+  entryMaxRisePct: number;
+  reentryCooldownMs: number;
+  sellUnitPrice: number;
+  repeatLogMs: number;
+  jupiter?: JupiterConfig;
+  momentum?: MomentumConfig;
+  bundle?: BundleConfig;
+  dev?: DevHistoryConfig;
+  pool?: PoolGuardConfig;
+  maxConcurrentScreens: number;
+  slotRetryMaxAgeMs: number;
 }
 
 export class Bot {
@@ -89,7 +115,15 @@ export class Bot {
 
   // one token at the time
   private sellExecutionCount = 0;
-  private openPositionMint: string | null = null;
+  private readonly slot: OneTokenSlot;
+  private readonly screens: ScreenLimiter;
+  private slotQueue: Array<
+    | { kind: 'pump'; mint: string; at: number; screened: NonNullable<Awaited<ReturnType<PumpTrader['screenCreate']>>> }
+    | { kind: 'swap'; mint: string; at: number; screened: NonNullable<Awaited<ReturnType<PumpTrader['screenPool']>>> }
+  > = [];
+  private readonly screening = new Set<string>();
+  private readonly queuedMints = new Set<string>();
+  private drainingSlot = false;
   private readonly positions = new PositionBook();
   private readonly pumpTrader: PumpTrader;
   private positionMonitor?: PositionMonitor;
@@ -103,6 +137,11 @@ export class Bot {
     private readonly txExecutor: TransactionExecutor,
     readonly config: BotConfig,
   ) {
+    this.slot = new OneTokenSlot(
+      config.oneTokenAtATime,
+      () => this.sellExecutionCount > 0 || (this.positionMonitor?.openCount() ?? 0) > 0,
+    );
+    this.screens = new ScreenLimiter(config.maxConcurrentScreens);
     this.isWarp = txExecutor instanceof WarpTransactionExecutor;
     this.isJito = txExecutor instanceof JitoTransactionExecutor;
 
@@ -146,11 +185,31 @@ export class Bot {
         checkMutable: config.checkMutable,
         quality: config.quality,
         staticGlobal: config.staticGlobal,
+        minSellOutFeeMultiple: config.minSellOutFeeMultiple,
+        maxDustSells: config.maxDustSells,
+        maxSellFeesLamports: config.maxSellFeesLamports,
+        minSolReserveLamports: config.minSolReserveLamports,
+        entryConfirmDelayMs: config.entryConfirmDelayMs,
+        entryMaxDropPct: config.entryMaxDropPct,
+        entryMaxRisePct: config.entryMaxRisePct,
+        reentryCooldownMs: config.reentryCooldownMs,
+        sellUnitPrice: config.sellUnitPrice,
+        jupiter: config.jupiter,
+        momentum: config.momentum,
+        bundle: config.bundle,
+        dev: config.dev,
+        pool: config.pool,
       },
       this.positions,
       config.buyers,
       config.blacklist,
     );
+    if (momentumEnabled(config.momentum)) {
+      this.pumpTrader.startMomentumWatch({
+        canBuy: (mint) => !this.screening.has(mint) && !this.queuedMints.has(mint) && this.slotFree(mint),
+        buy: (event) => this.buyPump(event),
+      });
+    }
   }
 
   watchOpenPositions(config: {
@@ -161,9 +220,26 @@ export class Bot {
     graceMs: number;
     confirmations: number;
     sellRetryIntervalMs: number;
+    pnlLogIntervalMs: number;
+    repeatLogMs: number;
+    minRecoveredValueLamports: bigint;
+    maxDustSells: number;
     useWebsocket: boolean;
+    dryRun: boolean;
+    trailingActivatePct: number;
+    trailingStopPct: number;
+    trailLockMinPnlPct: number;
+    extendMinPnlPct: number;
+    maxHoldMs: number;
+    reconcileIntervalMs: number;
+    poolDrainPct?: number;
+    poolLpCheck?: boolean;
   }) {
     this.positionMonitor = new PositionMonitor(this.connection, this.pumpTrader, this.config.wallet.publicKey, config);
+    this.positionMonitor.setOnClosed(() => {
+      void this.drainSlotQueue();
+    });
+    this.positionMonitor.setRaydiumSeller((mint, amount) => this.sellRaydiumHeld(mint, amount));
     this.positionMonitor.start();
     return this.positionMonitor.reconcile();
   }
@@ -178,34 +254,130 @@ export class Bot {
 
     if (this.config.dryRun) {
       logger.info('DRY_RUN is on. Transactions are signed locally and are not broadcast.');
+    }
+
+    await sweepWrappedSol(
+      this.connection,
+      this.config.wallet.publicKey,
+      async (instruction) => {
+        const latest = await this.connection.getLatestBlockhash(this.connection.commitment);
+        const message = new TransactionMessage({
+          payerKey: this.config.wallet.publicKey,
+          recentBlockhash: latest.blockhash,
+          instructions: [
+            ComputeBudgetProgram.setComputeUnitPrice({ microLamports: this.config.sellUnitPrice }),
+            ComputeBudgetProgram.setComputeUnitLimit({ units: 80_000 }),
+            instruction,
+          ],
+        }).compileToV0Message();
+        const tx = new VersionedTransaction(message);
+        tx.sign([this.config.wallet]);
+        const result = await this.txExecutor.executeAndConfirm(tx, this.config.wallet, latest);
+        return result.confirmed;
+      },
+      this.config.dryRun,
+    );
+
+    if (!this.config.dryRun) {
+      const balance = BigInt(await this.connection.getBalance(this.config.wallet.publicKey, this.connection.commitment));
+      const needed = quoteAtoms + 6_000_000n + this.config.minSolReserveLamports;
+      if (balance < needed) {
+        logger.error(
+          `Wallet SOL balance is below the buy size, rent, and MIN_SOL_RESERVE. Need ${needed} lamports, have ${balance}. Buys never spend the reserve, so sells keep fee and rent money. SOL is wrapped inside the swap when a venue needs WSOL.`,
+        );
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private readonly raydiumPools = new Map<string, LiquidityPoolKeysV4>();
+
+  private async sellRaydiumHeld(mint: PublicKey, amount: bigint): Promise<boolean> {
+    const poolKeys = this.raydiumPools.get(mint.toBase58());
+    if (!poolKeys || amount <= 0n) {
+      return false;
+    }
+    const tokenIn = new Token(TOKEN_PROGRAM_ID, poolKeys.baseMint, poolKeys.baseDecimals);
+    const tokenOut = this.config.quoteToken;
+    const ataIn = await getAssociatedTokenAddress(poolKeys.baseMint, this.config.wallet.publicKey);
+    const result = await this.swap(
+      poolKeys,
+      ataIn,
+      this.config.quoteAta,
+      tokenIn,
+      tokenOut,
+      new TokenAmount(tokenIn, new BN(amount.toString()), true),
+      this.config.sellSlippage,
+      this.config.wallet,
+      'sell',
+    );
+    return result.confirmed;
+  }
+
+  attachBlockhashCache(cache: import('./helpers/blockhash-cache').BlockhashCache) {
+    this.pumpTrader.attachBlockhashCache(cache);
+  }
+
+  sessionSummary(): string {
+    return this.pumpTrader.stats.summary();
+  }
+
+  private async reserveCoversBuy(mint: string): Promise<boolean> {
+    const quoteAtoms = BigInt(this.config.quoteAmount.raw.toString());
+    const needed = quoteAtoms + 6_000_000n + this.config.minSolReserveLamports;
+    const balance = BigInt(await this.connection.getBalance(this.config.wallet.publicKey, this.connection.commitment));
+    if (balance >= needed) {
       return true;
     }
+    logger.error(
+      { mint, balance: balance.toString(), needed: needed.toString() },
+      'Not enough SOL for the buy, rent, and the MIN_SOL_RESERVE kept for later sells. Buy was not sent.',
+    );
+    return false;
+  }
 
-    if (this.config.enableRaydium) {
-      try {
-        await getAccount(this.connection, this.config.quoteAta, this.connection.commitment);
-      } catch (error) {
-        logger.error(
-          `${this.config.quoteToken.symbol} token account not found in wallet: ${this.config.wallet.publicKey.toString()}`,
-        );
-        return false;
-      }
+  private async raydiumEntryOk(poolKeys: LiquidityPoolKeysV4): Promise<boolean> {
+    const delay = Math.max(0, this.config.entryConfirmDelayMs || 0);
+    if (delay <= 0) {
+      return true;
     }
-
-    if (this.config.enablePumpfun || this.config.enablePumpswap) {
-      const balance = BigInt(await this.connection.getBalance(this.config.wallet.publicKey, this.connection.commitment));
-      if (balance < quoteAtoms + 6_000_000n) {
-        logger.error(
-          `Wallet SOL balance is below the buy size plus about 0.006 SOL for the token account, pump volume account, and fees. Need ${quoteAtoms + 6_000_000n} lamports, have ${balance}.`,
-        );
-        return false;
-      }
+    const read = async () => {
+      const balance = await this.connection.getTokenAccountBalance(poolKeys.quoteVault, this.connection.commitment);
+      return BigInt(balance.value.amount);
+    };
+    let first: bigint;
+    let second: bigint;
+    try {
+      first = await read();
+      await sleep(delay);
+      second = await read();
+    } catch (error) {
+      logger.info({ mint: poolKeys.baseMint.toBase58(), error }, 'Skipping Raydium buy: could not read the pool quote');
+      return false;
     }
-
+    const reason = entryMomentumReason({
+      enabled: true,
+      firstValue: first,
+      decisionValue: second,
+      firstReal: first,
+      decisionReal: second,
+      maxDropPct: this.config.entryMaxDropPct,
+      maxRisePct: this.config.entryMaxRisePct,
+    });
+    if (reason) {
+      logger.info({ mint: poolKeys.baseMint.toBase58() }, `Skipping Raydium buy: ${reason}`);
+      this.pumpTrader.stats.skip(reason);
+      return false;
+    }
     return true;
   }
 
   public async buy(accountId: PublicKey, poolState: LiquidityStateV4) {
+    const mint = poolState.baseMint.toString();
+    if (isQuoteAssetMint(mint) || isQuoteAssetMint(poolState.quoteMint.toString())) {
+      return;
+    }
     logger.trace({ mint: poolState.baseMint }, `Processing new pool...`);
 
     if (this.config.useSnipeList && !this.snipeListCache?.isInList(poolState.baseMint.toString())) {
@@ -233,7 +405,15 @@ export class Bot {
       }
     }
 
-    const mint = poolState.baseMint.toString();
+    if (this.skipRejected(mint)) {
+      return;
+    }
+    if (!(await this.reserveCoversBuy(mint))) {
+      return;
+    }
+    if (!(await this.raydiumEntryOk(poolKeys))) {
+      return;
+    }
     if (!this.beginPosition(mint)) {
       return;
     }
@@ -269,10 +449,29 @@ export class Bot {
                 mint: poolState.baseMint.toString(),
                 signature: result.signature,
                 url: `https://solscan.io/tx/${result.signature}?cluster=${NETWORK}`,
+                route: 'raydium',
               },
               this.config.dryRun ? 'DRY_RUN simulated Raydium buy' : `Confirmed buy tx`,
             );
-
+            this.raydiumPools.set(mint, poolKeys);
+            if (this.positionMonitor) {
+              let tokens = 0n;
+              try {
+                const held = await this.connection.getTokenAccountBalance(mintAta, this.connection.commitment);
+                tokens = BigInt(held.value.amount);
+              } catch {
+                tokens = 0n;
+              }
+              if (tokens > 0n || this.config.dryRun) {
+                await this.positionMonitor.onBuy({
+                  mint: poolState.baseMint,
+                  tokenProgram: TOKEN_PROGRAM_ID,
+                  tokens: tokens > 0n ? tokens : 1n,
+                  solIn: BigInt(this.config.quoteAmount.raw.toString()),
+                  raydium: { baseVault: poolKeys.baseVault, quoteVault: poolKeys.quoteVault },
+                });
+              }
+            }
             break;
           }
 
@@ -303,6 +502,9 @@ export class Bot {
     let trackedSell = false;
     try {
       logger.trace({ mint: rawAccount.mint }, `Processing new token...`);
+      if (this.positionMonitor?.isWatching(rawAccount.mint.toString())) {
+        return;
+      }
       const amount = BigInt(rawAccount.amount.toString());
       if (this.positionMonitor && (tokenProgramId.equals(TOKEN_2022_PROGRAM_ID) || this.positions.get(rawAccount.mint.toString()))) {
         return;
@@ -388,6 +590,7 @@ export class Bot {
                 mint: rawAccount.mint.toString(),
                 signature: result.signature,
                 url: `https://solscan.io/tx/${result.signature}?cluster=${NETWORK}`,
+                route: 'raydium',
               },
               `Confirmed sell tx`,
             );
@@ -410,11 +613,15 @@ export class Bot {
           logger.error({ mint: rawAccount.mint.toString(), error, attempt: i + 1 }, 'Sell attempt threw');
         }
       }
+      await this.pumpTrader.attemptJupiterSell(rawAccount.mint, amount, 0n, true);
     } catch (error) {
       logger.error({ mint: rawAccount.mint.toString(), error }, `Failed to sell token`);
     } finally {
       if (trackedSell) {
         this.sellExecutionCount--;
+        if (this.sellExecutionCount === 0) {
+          void this.drainSlotQueue();
+        }
       }
     }
   }
@@ -462,6 +669,15 @@ export class Bot {
       poolKeys.version,
     );
 
+    const spendsSol = this.config.quoteToken.mint.equals(NATIVE_MINT);
+    const spend = BigInt(amountIn.raw.toString());
+    const swapIxs = innerTransaction.instructions;
+    const venueIxs = !spendsSol
+      ? swapIxs
+      : direction === 'buy'
+        ? raydiumBuyInstructions(wallet.publicKey, spend, swapIxs)
+        : raydiumSellInstructions(wallet.publicKey, swapIxs);
+    const fee = direction === 'sell' ? this.config.sellUnitPrice : this.config.unitPrice;
     const messageV0 = new TransactionMessage({
       payerKey: wallet.publicKey,
       recentBlockhash: latestBlockhash.blockhash,
@@ -469,7 +685,7 @@ export class Bot {
         ...(this.isWarp || this.isJito
           ? []
           : [
-              ComputeBudgetProgram.setComputeUnitPrice({ microLamports: this.config.unitPrice }),
+              ComputeBudgetProgram.setComputeUnitPrice({ microLamports: fee }),
               ComputeBudgetProgram.setComputeUnitLimit({ units: this.config.unitLimit }),
             ]),
         ...(direction === 'buy'
@@ -482,7 +698,7 @@ export class Bot {
               ),
             ]
           : []),
-        ...innerTransaction.instructions,
+        ...venueIxs,
         ...(direction === 'sell' && includeClose
           ? [createCloseAccountInstruction(ataIn, wallet.publicKey, wallet.publicKey, [], tokenProgramId)]
           : []),
@@ -577,47 +793,80 @@ export class Bot {
 
   public async buyPump(event: PumpCreateEvent) {
     const mint = event.mint.toBase58();
-    if (this.config.useSnipeList && !this.snipeListCache?.isInList(mint)) {
-      logger.debug({ mint }, 'Skipping pump buy because token is not in a snipe list');
+    if (isQuoteAssetMint(mint) || this.skipRejected(mint) || this.screening.has(mint) || this.queuedMints.has(mint)) {
       return;
     }
+    this.screening.add(mint);
+    try {
+      const screened = await this.screens.run(() => this.preparePump(event));
+      if (!screened || this.queuedMints.has(mint)) {
+        return;
+      }
+      if (!this.beginPosition(mint)) {
+        this.queuePassedBuy({ kind: 'pump', mint, at: Date.now(), screened });
+        return;
+      }
+      try {
+        await this.finishPump(screened);
+      } catch (error) {
+        logger.error({ mint, error }, 'Failed to buy pump token');
+      } finally {
+        this.endPosition(mint);
+      }
+    } finally {
+      this.screening.delete(mint);
+    }
+  }
+
+  private async preparePump(event: PumpCreateEvent) {
+    const mint = event.mint.toBase58();
+    if (this.skipRejected(mint)) {
+      return null;
+    }
+    if (this.config.useSnipeList && !this.snipeListCache?.isInList(mint)) {
+      logger.debug({ mint }, 'Skipping pump buy because token is not in a snipe list');
+      return null;
+    }
     if (this.positions.get(mint)) {
-      return;
+      return null;
     }
     if (this.config.autoBuyDelay > 0) {
       await sleep(this.config.autoBuyDelay);
     }
+    return this.pumpTrader.screenCreate(event);
+  }
 
-    const screened = await this.pumpTrader.screenCreate(event);
+  public async buyPumpSwap(event: CreatePoolEvent) {
+    const hinted = event.baseMint.toBase58();
+    const hintedQuote = event.quoteMint.toBase58();
+    if (isQuoteAssetMint(hinted) && isQuoteAssetMint(hintedQuote)) {
+      return;
+    }
+    if (this.skipRejected(hinted) || this.skipRejected(hintedQuote)) {
+      return;
+    }
+    const screened = await this.screens.run(() => this.prepareSwap(event));
     if (!screened) {
       return;
     }
-    if (!this.beginPosition(mint)) {
+    const mint = screened.position.mint.toBase58();
+    if (isQuoteAssetMint(mint) || this.skipRejected(mint) || this.positions.get(mint) || this.queuedMints.has(mint)) {
       return;
     }
-
+    if (!this.beginPosition(mint)) {
+      this.queuePassedBuy({ kind: 'swap', mint, at: Date.now(), screened });
+      return;
+    }
     try {
-      const result = await this.pumpTrader.commitCreate(screened);
-      if (!result) {
-        return;
-      }
-      if (this.positionMonitor && this.config.autoSell) {
-        await this.positionMonitor.onBuy({
-          mint: event.mint,
-          tokenProgram: result.position.baseTokenProgram,
-          tokens: result.tokensOut,
-          solIn: result.solIn ?? BigInt(this.config.quoteAmount.raw.toString()),
-          pump: result.position,
-        });
-      }
+      await this.finishSwap(screened);
     } catch (error) {
-      logger.error({ mint, error }, 'Failed to buy pump token');
+      logger.error({ mint, error }, 'Failed to buy PumpSwap token');
     } finally {
       this.endPosition(mint);
     }
   }
 
-  public async buyPumpSwap(event: CreatePoolEvent) {
+  private async prepareSwap(event: CreatePoolEvent) {
     if (
       this.config.useSnipeList &&
       !this.snipeListCache?.isInList(event.baseMint.toBase58()) &&
@@ -627,63 +876,134 @@ export class Bot {
         { baseMint: event.baseMint.toBase58(), quoteMint: event.quoteMint.toBase58() },
         'Skipping PumpSwap buy because token is not in a snipe list',
       );
-      return;
+      return null;
     }
     if (this.config.autoBuyDelay > 0) {
       await sleep(this.config.autoBuyDelay);
     }
+    return this.pumpTrader.screenPool(event);
+  }
 
-    const screened = await this.pumpTrader.screenPool(event);
-    if (!screened) {
+  private async finishPump(screened: NonNullable<Awaited<ReturnType<PumpTrader['screenCreate']>>>) {
+    const result = await this.pumpTrader.commitCreate(screened);
+    if (!result) {
       return;
     }
-    const mint = screened.position.mint.toBase58();
-    if (this.positions.get(mint) || !this.beginPosition(mint)) {
-      return;
-    }
-
-    try {
-      const result = await this.pumpTrader.commitPool(screened);
-      if (!result) {
-        return;
-      }
-      if (this.positionMonitor && this.config.autoSell) {
-        const tokenProgram = result.position.tokenIsBase ? result.position.baseTokenProgram : result.position.quoteTokenProgram;
-        await this.positionMonitor.onBuy({
-          mint: result.position.mint,
-          tokenProgram,
-          tokens: result.tokensOut,
-          solIn: result.solIn ?? BigInt(this.config.quoteAmount.raw.toString()),
-          swap: result.position,
-        });
-      }
-    } catch (error) {
-      logger.error({ mint, error }, 'Failed to buy PumpSwap token');
-    } finally {
-      this.endPosition(mint);
+    if (this.positionMonitor && this.config.autoSell) {
+      await this.positionMonitor.onBuy({
+        mint: screened.event.mint,
+        tokenProgram: result.position.baseTokenProgram,
+        tokens: result.tokensOut,
+        solIn: result.solIn ?? BigInt(this.config.quoteAmount.raw.toString()),
+        pump: result.position,
+      });
     }
   }
 
-  private beginPosition(mint: string): boolean {
-    if (!this.config.oneTokenAtATime) {
-      return true;
+  private async finishSwap(screened: NonNullable<Awaited<ReturnType<PumpTrader['screenPool']>>>) {
+    const result = await this.pumpTrader.commitPool(screened);
+    if (!result) {
+      return;
     }
-    if (this.openPositionMint !== null || this.sellExecutionCount > 0) {
-      logger.debug(
-        { mint, holding: this.openPositionMint },
-        'Skipping buy because one token at a time is on and a position is already open',
-      );
+    if (this.positionMonitor && this.config.autoSell) {
+      const tokenProgram = result.position.tokenIsBase ? result.position.baseTokenProgram : result.position.quoteTokenProgram;
+      await this.positionMonitor.onBuy({
+        mint: result.position.mint,
+        tokenProgram,
+        tokens: result.tokensOut,
+        solIn: result.solIn ?? BigInt(this.config.quoteAmount.raw.toString()),
+        swap: result.position,
+      });
+    }
+  }
+
+  private queuePassedBuy(item: (typeof this.slotQueue)[number]) {
+    if (this.config.slotRetryMaxAgeMs <= 0) {
+      logger.info({ mint: item.mint }, `Skipping ${item.mint}: one token at a time is on and retries are off`);
+      return;
+    }
+    this.slotQueue = enqueueRetry(this.slotQueue, item);
+    this.queuedMints.add(item.mint);
+    this.pumpTrader.stats.skip('one token at a time');
+    logger.info(
+      { mint: item.mint, holding: this.slot.holding },
+      `Skipping ${item.mint}: one token at a time is on. It will be retried if the slot frees while the coin is still fresh.`,
+    );
+  }
+
+  private async drainSlotQueue() {
+    if (this.drainingSlot) {
+      return;
+    }
+    this.drainingSlot = true;
+    try {
+      for (;;) {
+        const now = Date.now();
+        const { next, rest, expired } = nextRetry(this.slotQueue, now, this.config.slotRetryMaxAgeMs);
+        for (const row of expired) {
+          this.queuedMints.delete(row.mint);
+          logger.info({ mint: row.mint }, `Skipping ${row.mint}: the one-token slot freed after the retry window`);
+        }
+        if (!next) {
+          this.slotQueue = rest;
+          return;
+        }
+        if (!this.slotFree(next.mint)) {
+          this.slotQueue = [next, ...rest];
+          return;
+        }
+        this.slotQueue = rest;
+        this.queuedMints.delete(next.mint);
+        if (!this.beginPosition(next.mint)) {
+          this.slotQueue = enqueueRetry(this.slotQueue, next);
+          this.queuedMints.add(next.mint);
+          return;
+        }
+        try {
+          if (next.kind === 'pump') {
+            await this.finishPump(next.screened);
+          } else {
+            await this.finishSwap(next.screened);
+          }
+        } catch (error) {
+          logger.error({ mint: next.mint, error }, 'Failed to buy a queued token');
+        } finally {
+          this.endPosition(next.mint);
+        }
+      }
+    } finally {
+      this.drainingSlot = false;
+    }
+  }
+
+  private skipRejected(mint: string): boolean {
+    const prior = this.pumpTrader.rejection(mint);
+    if (!prior) {
       return false;
     }
-    this.openPositionMint = mint;
+    logger.info({ mint }, `Skipping ${mint}: rejected earlier this session (${prior})`);
     return true;
   }
 
-  private endPosition(mint: string) {
-    if (!this.config.oneTokenAtATime || this.openPositionMint !== mint) {
-      return;
+  private slotFree(mint: string): boolean {
+    if (isQuoteAssetMint(mint)) {
+      return false;
     }
-    this.openPositionMint = null;
+    return this.slot.slotFree(mint);
+  }
+
+  private beginPosition(mint: string): boolean {
+    if (isQuoteAssetMint(mint)) {
+      return false;
+    }
+    return this.slot.beginPosition(mint);
+  }
+
+  private endPosition(mint: string) {
+    this.slot.endPosition(mint);
+    if (!this.drainingSlot) {
+      void this.drainSlotQueue();
+    }
   }
 
   private async closeEmptyTokenAccount(account: PublicKey, tokenProgramId: PublicKey) {

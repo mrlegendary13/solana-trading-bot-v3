@@ -1,7 +1,7 @@
 import assert from 'assert';
 import { ExtensionType } from '@solana/spl-token';
 import { Keypair } from '@solana/web3.js';
-import { holderPercents, momentumReason, sellabilityReason, QualityConfig } from '../pump/quality';
+import { holderPercents, holderReadFailure, momentumReason, sellabilityReason, QualityConfig } from '../pump/quality';
 import { BuyerTracker } from '../pump/tracking';
 
 function tlv(type: number, data: Buffer): Buffer {
@@ -107,5 +107,10 @@ tracker.noteCreate('mint-2', 'creator', 12);
 tracker.noteCreate('mint-3', 'creator', 13);
 tracker.noteCreate('mint-4', 'creator', 14);
 assert.strictEqual(tracker.launches('creator'), 4);
+
+assert.strictEqual(
+  holderReadFailure('CzxG1QKvexample', new Error('Invalid param: not a Token mint')),
+  'holder read failed for CzxG1QKvexample: Invalid param: not a Token mint',
+);
 
 console.log('quality tests passed');

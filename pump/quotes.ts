@@ -5,6 +5,7 @@ import {
   PUMPSWAP_LP_FEE_BPS,
   PUMPSWAP_PROTOCOL_FEE_BPS,
 } from './constants';
+import { cappedSellQuote } from './sell-guard';
 
 function ceilDiv(numerator: bigint, denominator: bigint): bigint {
   return (numerator + denominator - 1n) / denominator;
@@ -39,6 +40,64 @@ export function quoteBondingCurveBuy(
   return ((net - 1n) * virtualTokenReserves) / (virtualQuoteReserves + net - 1n);
 }
 
+/** SOL the bonding-curve buy adds to the virtual and real quote reserves. */
+export function bondingCurveQuoteAdded(
+  spendableQuoteIn: bigint,
+  protocolFeeBps = BONDING_CURVE_PROTOCOL_FEE_BPS,
+  creatorFeeBps = BONDING_CURVE_CREATOR_FEE_BPS,
+): bigint {
+  const totalFeeBps = protocolFeeBps + creatorFeeBps;
+  if (spendableQuoteIn <= 0n || totalFeeBps < 0n) {
+    return 0n;
+  }
+  let net = (spendableQuoteIn * 10_000n) / (10_000n + totalFeeBps);
+  const fees = ceilDiv(net * protocolFeeBps, 10_000n) + ceilDiv(net * creatorFeeBps, 10_000n);
+  if (net + fees > spendableQuoteIn) {
+    net -= net + fees - spendableQuoteIn;
+  }
+  return net > 1n ? net - 1n : 0n;
+}
+
+/**
+ * Tokens `spend` buys on these reserves, then the SOL those tokens sell for on
+ * the same reserves. The sell is capped at the real SOL the curve can pay.
+ *
+ * The buy is not applied to the reserves first. Doing that cancels the
+ * constant product and the result is only the fee, the same number on every
+ * curve that can pay it.
+ */
+export function executablePumpBuyValue(
+  spend: bigint,
+  virtualToken: bigint,
+  virtualQuote: bigint,
+  realQuote: bigint,
+  protocolFeeBps = BONDING_CURVE_PROTOCOL_FEE_BPS,
+  creatorFeeBps = BONDING_CURVE_CREATOR_FEE_BPS,
+): { tokens: bigint; sellLamports: bigint } {
+  const tokens = quoteBondingCurveBuy(spend, virtualToken, virtualQuote, protocolFeeBps, creatorFeeBps);
+  if (tokens <= 0n) {
+    return { tokens: 0n, sellLamports: 0n };
+  }
+  const sold = quoteBondingCurveSell(tokens, virtualToken, virtualQuote, protocolFeeBps, creatorFeeBps);
+  return { tokens, sellLamports: cappedSellQuote(sold, realQuote) };
+}
+
+/** Largest raw sell whose gross quote out does not exceed the SOL actually in the curve. */
+export function maxPayableSellAmount(virtualToken: bigint, virtualQuote: bigint, realQuote: bigint): bigint {
+  if (virtualToken <= 0n || virtualQuote <= 0n || realQuote <= 0n) {
+    return 0n;
+  }
+  if (virtualQuote <= realQuote) {
+    return virtualToken;
+  }
+  const amount = (realQuote * virtualToken) / (virtualQuote - realQuote);
+  if (amount <= 1n) {
+    return amount;
+  }
+  const gross = (amount * virtualQuote) / (virtualToken + amount);
+  return gross > realQuote ? amount - 1n : amount;
+}
+
 /** Tokens → quote. Fees are taken out of the constant-product output. */
 export function quoteBondingCurveSell(
   tokenAmountIn: bigint,
@@ -70,6 +129,39 @@ export function quotePumpSwapBuy(
     return 0n;
   }
   return (baseReserve * net) / (quoteReserve + net);
+}
+
+/** Quote added to a PumpSwap pool by a buy, after the pool fee. */
+export function pumpSwapQuoteAdded(spendableQuoteIn: bigint, totalFeeBps: bigint): bigint {
+  if (spendableQuoteIn <= 0n || totalFeeBps < 0n) {
+    return 0n;
+  }
+  return (spendableQuoteIn * 10_000n) / (10_000n + totalFeeBps);
+}
+
+/**
+ * Tokens `spend` buys on these pool reserves, then the SOL those tokens sell
+ * for on the same reserves. The buy is not folded back into the pool: that
+ * cancels the constant product and ignores how deep the pool is.
+ */
+export function executablePumpSwapBuyValue(
+  spend: bigint,
+  baseReserve: bigint,
+  quoteReserve: bigint,
+  realSol: bigint,
+  totalFeeBps: bigint,
+  tokenIsBase: boolean,
+): { tokens: bigint; sellLamports: bigint } {
+  const tokens = tokenIsBase
+    ? quotePumpSwapBuy(spend, baseReserve, quoteReserve, totalFeeBps)
+    : quotePumpSwapSell(spend, baseReserve, quoteReserve, totalFeeBps);
+  if (tokens <= 0n) {
+    return { tokens: 0n, sellLamports: 0n };
+  }
+  const sold = tokenIsBase
+    ? quotePumpSwapSell(tokens, baseReserve, quoteReserve, totalFeeBps)
+    : quotePumpSwapBuy(tokens, baseReserve, quoteReserve, totalFeeBps);
+  return { tokens, sellLamports: cappedSellQuote(sold, realSol) };
 }
 
 export function quotePumpSwapSell(
